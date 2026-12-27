@@ -28,6 +28,65 @@ const dustLimit = 546
 // and refusing it keeps the fee arithmetic below inside int64.
 const maxFeeRate = 10_000
 
+// maxServerFeeRate is the stricter plausibility ceiling applied to fee rates
+// returned by an Esplora server (as opposed to an explicit rate typed by the
+// user). A compromised or misconfigured node quoting 9,999 sat/vB must not
+// drain a contract output automatically.
+const maxServerFeeRate = 500.0
+
+// checkServerFeeRate refuses an implausible fee rate supplied by an Esplora
+// server before signing.
+func checkServerFeeRate(feeRate float64) error {
+	if !(feeRate > 0) || math.IsNaN(feeRate) || math.IsInf(feeRate, 0) {
+		return errors.New("the Bitcoin node returned an unusable fee estimate; enter an explicit fee rate")
+	}
+	if feeRate > maxServerFeeRate {
+		return fmt.Errorf("the Bitcoin node quoted %.2f sat/vB, above the %.0f sat/vB automatic "+
+			"ceiling; verify your Esplora node or enter an explicit fee rate", feeRate, maxServerFeeRate)
+	}
+	return nil
+}
+
+// exceedsAutoFeeShare reports whether fee consumes more than 25% of value.
+func exceedsAutoFeeShare(fee, value int64) bool {
+	return value > 0 && fee*4 > value
+}
+
+// checkServerSpendFee refuses an automatic spend whose fee exceeds 25% of the
+// funding value unless the user explicitly confirmed it.
+func checkServerSpendFee(feeRate float64, spend *SpendResult, fundingValue int64, confirmHighFee bool) error {
+	if err := checkServerFeeRate(feeRate); err != nil {
+		return err
+	}
+	if !confirmHighFee && exceedsAutoFeeShare(spend.Fee, fundingValue) {
+		pct := float64(spend.Fee) * 100 / float64(fundingValue)
+		return fmt.Errorf("automatic fee of %d sat (%.1f%% of the %d sat output at %.2f sat/vB) "+
+			"exceeds the 25%% automatic cap; tick high-fee confirmation or enter an explicit fee rate "+
+			"if you intend to pay that much", spend.Fee, pct, fundingValue, feeRate)
+	}
+	return nil
+}
+
+// capFeeRateForShare returns the highest sat/vB rate (at least minRelayFeeRate)
+// whose fee stays within 25% of fundingValue, or 0 if even 1 sat/vB exceeds it.
+func capFeeRateForShare(fundingValue int64, vsize int) float64 {
+	budget := fundingValue / 4
+	if budget <= 0 || vsize <= 0 {
+		return 0
+	}
+	rate := math.Floor(float64(budget)/float64(vsize)*100) / 100
+	if rate > maxServerFeeRate {
+		rate = maxServerFeeRate
+	}
+	for rate >= minRelayFeeRate && feeFor(rate, vsize) > budget {
+		rate = math.Round((rate-0.01)*100) / 100
+	}
+	if rate < minRelayFeeRate {
+		return 0
+	}
+	return rate
+}
+
 // FundingOutput identifies the contract output being spent. The last three
 // fields are a snapshot from the last Refresh rather than a live figure, and
 // take no part in signing: a spend is built from the outpoint and the value.

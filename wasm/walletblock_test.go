@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/zenon/ferry-web/wasm/chain"
+	"github.com/zenon/ferry-web/wasm/znn"
 )
 
 // diffSignedBlock is the check that runs after the wallet has already acted, so
@@ -445,5 +446,95 @@ func TestZenonAmountsAreCanonical(t *testing.T) {
 	if _, err := m.Create(CreateParams{Role: RoleInitiator, Leg: LegSend, AmountSats: 400_000,
 		DestAddr: regtestDest, ZenonAmount: " 1.25 "}); err != nil {
 		t.Errorf("a plain amount was refused at create: %v", err)
+	}
+}
+
+// planCreate enforces MaxZenonCreateLock against BOTH the latest momentum time
+// and the local clock, refuses pre-upgrade swaps with excessive BTC locktimes,
+// and warns on locks longer than 72h.
+func TestPlanCreateCapsExpirationAgainstMomentumAndClock(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Method {
+		case "embedded.token.getByZts":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{
+				"tokenStandard": znn.ZnnTokenStandard,
+				"decimals":      8,
+			}})
+		case "embedded.htlc.getProxyUnlockStatus":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": true})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": nil})
+		}
+	}))
+	defer srv.Close()
+
+	mgr := &Manager{
+		Store:   NewStore(NewMemStorage()),
+		Chain:   &stubBackend{feeRate: 2},
+		Znn:     znn.New(srv.URL),
+		Network: "regtest",
+	}
+	now := time.Now().UTC().Unix()
+	peer := "z1qq6eg8n43g032hanpsfp02qcdmv7zfj3y2lt5d"
+	_, hash, _ := NewSecret()
+
+	baseSwap := func(btcLock, expSecs int64) *Swap {
+		return &Swap{
+			ID: "cc00000000000001", Network: "regtest", Role: RoleInitiator, Leg: LegReceive,
+			State: StateAwaitingFunding, Key: mustKey(t), SecretHash: hash, AmountSats: 400_000,
+			Contract: []byte{0x51}, ContractAddr: regtestDest, DestAddr: regtestDest,
+			LockTime: btcLock,
+			Zenon: ZenonLeg{
+				SelfAddress:       peer,
+				PeerAddress:       peer,
+				AmountDisplay:     "10",
+				ExpirationSeconds: int(expSecs),
+			},
+		}
+	}
+
+	// 1. Huge ExpirationSeconds (30 days) refused against momentum & clock.
+	swHuge := baseSwap(now+48*3600, 30*24*3600)
+	p1 := &walletBlockPlan{Block: newWalletBlock(69, peer)}
+	if err := planCreate(t.Context(), mgr, swHuge, peer, &znn.Momentum{Timestamp: now}, p1); err == nil ||
+		!strings.Contains(err.Error(), "refusing to lock") {
+		t.Fatalf("planCreate accepted 30-day ExpirationSeconds: %v", err)
+	}
+
+	// 2. Hostile Zenon node serving a far-future momentum timestamp (2035) refused by wall clock.
+	swNormal := baseSwap(now+24*3600, 48*3600)
+	p2 := &walletBlockPlan{Block: newWalletBlock(69, peer)}
+	farFutureMom := &znn.Momentum{Timestamp: now + 365*24*3600}
+	if err := planCreate(t.Context(), mgr, swNormal, peer, farFutureMom, p2); err == nil ||
+		!strings.Contains(err.Error(), "refusing to lock") {
+		t.Fatalf("planCreate accepted far-future momentum timestamp: %v", err)
+	}
+
+	// 3. Pre-upgrade swap with multi-year BTC LockTime refused even if ExpirationSeconds is small.
+	swOldLock := baseSwap(now+60*24*3600, 48*3600)
+	p3 := &walletBlockPlan{Block: newWalletBlock(69, peer)}
+	if err := planCreate(t.Context(), mgr, swOldLock, peer, &znn.Momentum{Timestamp: now}, p3); err == nil ||
+		!strings.Contains(err.Error(), "excessive timelock") {
+		t.Fatalf("planCreate accepted pre-upgrade excessive LockTime: %v", err)
+	}
+
+	// 4. Valid 5-day lock succeeds and emits a long-lock warning on plan.Warnings.
+	swFiveDays := baseSwap(now+4*24*3600, 5*24*3600)
+	p4 := &walletBlockPlan{Block: newWalletBlock(69, peer)}
+	if err := planCreate(t.Context(), mgr, swFiveDays, peer, &znn.Momentum{Timestamp: now}, p4); err != nil {
+		t.Fatalf("planCreate refused valid 5-day lock: %v", err)
+	}
+	warned := false
+	for _, w := range p4.Warnings {
+		if strings.Contains(w, "longer than the usual 48h") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Fatalf("5-day lock produced no long-lock warning: %v", p4.Warnings)
 	}
 }

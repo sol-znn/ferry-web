@@ -161,6 +161,24 @@ func NewPostID() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
+// Bounds enforced on inbound board events and post fields so one stranger's
+// malformed or bloated relay event cannot tie up the WASM module and its global
+// Web Lock in JSON unmarshalling or repeated ECDSA/taproot key recovery.
+const (
+	maxPostContentBytes = 4096
+	maxPostTags         = 32
+	maxPostTagElems     = 8
+	maxPostTagBytes     = 2048
+	maxPostProofs       = 2
+	maxPostZenonAmtLen  = 40
+	maxPostBtcAddrLen   = 128
+	maxPostZnnAddrLen   = 64
+	maxPostTokenLen     = 64
+	maxProofSchemeLen   = 32
+	maxProofPubKeyLen   = 130
+	maxProofSigLen      = 256
+)
+
 // validate refuses a post that could not describe a trade.
 //
 // Run on the way OUT as well as on the way in, and that is deliberate: a post
@@ -218,17 +236,59 @@ func (p BoardPost) validate() error {
 	if strings.TrimSpace(p.ZenonAmt) == "" {
 		return errors.New("a board post needs a Zenon amount — it is half the trade")
 	}
+	if len(p.ZenonAmt) > maxPostZenonAmtLen {
+		return fmt.Errorf("that Zenon amount is %d characters and the limit is %d",
+			len(p.ZenonAmt), maxPostZenonAmtLen)
+	}
 	if normalDecimal(p.ZenonAmt) == "" || strings.ContainsAny(p.ZenonAmt, "-eE") {
 		return fmt.Errorf("%q is not a Zenon amount this can read", p.ZenonAmt)
+	}
+	if len(p.ZenonToken) > maxPostTokenLen {
+		return fmt.Errorf("that Zenon token is %d characters and the limit is %d",
+			len(p.ZenonToken), maxPostTokenLen)
 	}
 	if p.ZenonToken != "" {
 		if _, err := znn.ParseTokenStandard(p.ZenonToken); err != nil {
 			return err
 		}
 	}
+	if len(p.BtcAddr) > maxPostBtcAddrLen {
+		return fmt.Errorf("that Bitcoin address is %d characters and the limit is %d",
+			len(p.BtcAddr), maxPostBtcAddrLen)
+	}
+	if len(p.ZnnAddr) > maxPostZnnAddrLen {
+		return fmt.Errorf("that Zenon address is %d characters and the limit is %d",
+			len(p.ZnnAddr), maxPostZnnAddrLen)
+	}
 	if p.ZnnAddr != "" {
 		if _, err := znn.ParseAddress(p.ZnnAddr); err != nil {
 			return err
+		}
+	}
+	if len(p.Proofs) > maxPostProofs {
+		return fmt.Errorf("a board post carries %d proofs and the limit is %d",
+			len(p.Proofs), maxPostProofs)
+	}
+	seenSchemes := make(map[string]bool, len(p.Proofs))
+	for _, pr := range p.Proofs {
+		if pr.Scheme == "" || len(pr.Scheme) > maxProofSchemeLen {
+			return fmt.Errorf("a proof scheme must be 1..%d characters", maxProofSchemeLen)
+		}
+		if seenSchemes[pr.Scheme] {
+			return fmt.Errorf("a board post carries more than one %q proof", pr.Scheme)
+		}
+		seenSchemes[pr.Scheme] = true
+		if len(pr.Address) > maxPostBtcAddrLen {
+			return fmt.Errorf("a proof address is %d characters and the limit is %d",
+				len(pr.Address), maxPostBtcAddrLen)
+		}
+		if len(pr.PubKey) > maxProofPubKeyLen {
+			return fmt.Errorf("a proof public key is %d characters and the limit is %d",
+				len(pr.PubKey), maxProofPubKeyLen)
+		}
+		if len(pr.Sig) > maxProofSigLen {
+			return fmt.Errorf("a proof signature is %d characters and the limit is %d",
+				len(pr.Sig), maxProofSigLen)
 		}
 	}
 	if p.LockHours < 0 || p.LockHours > 720 {
@@ -496,6 +556,30 @@ type Listing struct {
 // a bad proof means an unverified post, not an invalid one, and hiding it would
 // hide the evidence that somebody is claiming an address they do not hold.
 func ReadPost(ev *NostrEvent, network string, now time.Time) (*Listing, error) {
+	if ev == nil {
+		return nil, errors.New("missing board post event")
+	}
+	if len(ev.Content) > maxPostContentBytes {
+		return nil, fmt.Errorf("board post payload is %d bytes and the limit is %d",
+			len(ev.Content), maxPostContentBytes)
+	}
+	if len(ev.Tags) > maxPostTags {
+		return nil, fmt.Errorf("board post event has %d tags and the limit is %d",
+			len(ev.Tags), maxPostTags)
+	}
+	tagBytes := 0
+	for _, tag := range ev.Tags {
+		if len(tag) > maxPostTagElems {
+			return nil, fmt.Errorf("board post tag has %d elements and the limit is %d",
+				len(tag), maxPostTagElems)
+		}
+		for _, elem := range tag {
+			tagBytes += len(elem)
+			if tagBytes > maxPostTagBytes {
+				return nil, fmt.Errorf("board post tags exceed %d bytes", maxPostTagBytes)
+			}
+		}
+	}
 	if err := verifyEvent(ev); err != nil {
 		return nil, err
 	}

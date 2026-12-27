@@ -11,6 +11,8 @@ import {
 import {Button, CopyButton} from 'nom-ui'
 import InfoTip from './InfoTip.vue'
 import {api} from '@/core/api'
+import {isUncertainSendError} from '@/core/zenon-wallet'
+import {useFerry} from '@/core/composables/useFerry'
 import {useSettings} from '@/core/composables/useSettings'
 import {useAutoMode} from '@/core/composables/useAutoMode'
 import {useZenonWallet} from '@/core/composables/useZenonWallet'
@@ -47,6 +49,7 @@ const props = defineProps<{
 const emit = defineEmits<{(e: 'done', swap: Swap): void}>()
 
 const {body: settings} = useSettings()
+const {reload: reloadSwaps} = useFerry()
 const autoMode = useAutoMode()
 const {
   available: walletAvailable,
@@ -56,6 +59,9 @@ const {
   connecting: walletConnecting,
   sending: walletSending,
   epoch: walletEpoch,
+  isCreateUncertain,
+  markCreateUncertain,
+  clearCreateUncertain,
   identity: walletIdentity,
   connect: walletConnect,
   forget: walletForget,
@@ -68,6 +74,24 @@ const error = ref('')
 const notice = ref('')
 const preparing = ref(false)
 const checking = ref(false)
+const searchingChain = ref(false)
+
+/** True while a prior `htlc.Create` send ended with an unknown outcome (timeout,
+ *  missing hash, or ambiguous wallet error). Requires a chain search before
+ *  another create can be prepared so the user cannot double-lock ZNN. */
+const createUncertain = computed(
+  () => props.action === 'create' && isCreateUncertain(props.swap.id),
+)
+
+// Once the HTLC id is known on the swap (found on chain, pasted, or delivered
+// by a late wallet resolution), clear any uncertain-create gate.
+watch(
+  () => props.swap.zenon?.htlcId,
+  (id) => {
+    if (id) clearCreateUncertain(props.swap.id)
+  },
+  {immediate: true},
+)
 
 /**
  * The wallet state the plan on screen was built against. A plan is a proposal
@@ -121,7 +145,12 @@ const label = computed(
 )
 
 const busy = computed(
-  () => preparing.value || checking.value || walletSending.value || Boolean(props.disabled),
+  () =>
+    preparing.value ||
+    checking.value ||
+    searchingChain.value ||
+    walletSending.value ||
+    Boolean(props.disabled),
 )
 
 /**
@@ -151,6 +180,12 @@ async function checkSync(): Promise<WalletSync> {
 }
 
 async function prepare() {
+  if (createUncertain.value) {
+    error.value =
+      'The previous HTLC create outcome is unknown. Search Zenon for your HTLC first before ' +
+      'preparing another one, so you do not lock ZNN twice.'
+    return
+  }
   error.value = ''
   notice.value = ''
   plan.value = null
@@ -173,6 +208,41 @@ async function prepare() {
 }
 
 /**
+ * Search the Zenon chain after an uncertain `create` send to check whether the
+ * wallet actually published the HTLC before allowing another create attempt.
+ */
+async function searchChainForCreate() {
+  error.value = ''
+  notice.value = ''
+  searchingChain.value = true
+  try {
+    const r = await api.findZenon(props.swap.id, settings.value)
+    if (r.swap?.zenon?.htlcId) {
+      clearCreateUncertain(props.swap.id)
+      emit('done', r.swap)
+      notice.value = r.error
+        ? `Found HTLC ${r.swap.zenon.htlcId} on chain (do not create another): ${r.error}`
+        : `Found your HTLC ${r.swap.zenon.htlcId} on chain — no second create is needed.`
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    // Only clear the uncertain-create lock when the chain was actually queried
+    // and returned zero matching HTLC creates in the recent account history.
+    // A node error or an unverified candidate ("found N HTLC...") keeps the lock.
+    if (msg.startsWith('nothing in the last ')) {
+      clearCreateUncertain(props.swap.id)
+      notice.value =
+        'Checked your Zenon address on chain and found no HTLC for this swap. Confirm in ' +
+        'Syrius history that nothing is still pending before trying again.'
+    } else {
+      error.value = msg
+    }
+  } finally {
+    searchingChain.value = false
+  }
+}
+
+/**
  * Do the failed step again, whichever one it was.
  *
  * Everything the wallet can refuse leaves this card in one of two recoverable
@@ -187,6 +257,10 @@ async function prepare() {
  * the bit that broke is how a recoverable moment turns into an abandoned swap.
  */
 async function retry() {
+  if (createUncertain.value) {
+    await searchChainForCreate()
+    return
+  }
   error.value = ''
   notice.value = ''
   if (plan.value) await sign()
@@ -198,12 +272,17 @@ async function sign() {
   if (!current) return
   error.value = ''
   notice.value = ''
+  const swapId = props.swap.id
+  const action = props.action
+  const settingsSnapshot = JSON.parse(JSON.stringify(settings.value)) as typeof settings.value
+  let signerAddress = walletAddress.value
   try {
     // Checked again, immediately before handing the block over. The wallet may
     // have been switched in the time it took to read the summary, and the
     // extension announces that only sometimes — so the state is re-read rather
     // than assumed to be the one prepare() saw.
     await checkSync()
+    signerAddress = walletAddress.value
     if (walletEpoch.value !== planEpoch.value || walletAddress.value !== current.signer) {
       plan.value = null
       throw new Error(
@@ -239,14 +318,15 @@ async function sign() {
     // reported; and for a create the hash IS the HTLC id, so it goes through
     // the same verification a counterparty's id goes through.
     const result = await api.walletSent(
-      props.swap.id,
-      props.action,
+      swapId,
+      action,
       sent.hash,
-      walletAddress.value,
-      settings.value,
+      signerAddress,
+      settingsSnapshot,
       {proposed: current.block, signed: sent.signed},
     )
     plan.value = null
+    if (action === 'create') clearCreateUncertain(swapId)
     emit('done', result.swap)
     if (result.error) {
       // Almost always "not on the chain yet": an account block takes a momentum
@@ -262,6 +342,42 @@ async function sign() {
       notice.value = `Published as ${sent.hash}.`
     }
   } catch (err) {
+    if (isUncertainSendError(err)) {
+      // Never leave the prepared plan on screen after an uncertain send — doing
+      // so would offer "Try signing again" and risk locking a second HTLC.
+      plan.value = null
+      if (action === 'create') {
+        markCreateUncertain(swapId)
+        autoMode.halt(swapId, err.message)
+      }
+      // Keep listening on the original wallet promise: if the user approves the
+      // still-open Syrius window after the timeout, still record the published
+      // hash onto the swap even if this component has since been navigated away.
+      if (err.late) {
+        void err.late.then(async (lateSent) => {
+          if (!lateSent?.hash) return
+          try {
+            const lateRes = await api.walletSent(
+              swapId,
+              action,
+              lateSent.hash,
+              signerAddress,
+              settingsSnapshot,
+              {proposed: current.block, signed: lateSent.signed},
+            )
+            if (action === 'create') clearCreateUncertain(swapId)
+            await reloadSwaps('active')
+            if (props.swap.id === swapId) {
+              error.value = ''
+              notice.value = `Late wallet reply recorded as ${lateSent.hash}.`
+              emit('done', lateRes.swap)
+            }
+          } catch {
+            // The chain search button remains available to recover the id.
+          }
+        })
+      }
+    }
     error.value = err instanceof Error ? err.message : String(err)
   }
 }
@@ -280,7 +396,9 @@ async function sign() {
  * because the first create was not readable yet.
  */
 async function autoRun() {
-  if (!props.auto || busy.value || walletSending.value || plan.value) return
+  if (!props.auto || busy.value || walletSending.value || plan.value || createUncertain.value) {
+    return
+  }
   // Connecting is left to the user, and deliberately. Syrius approves a site in
   // a window of its own, and a page that asks for that on load — before anybody
   // has touched it, possibly for several swaps at once — is a page that gets
@@ -361,7 +479,7 @@ watch(
             · chain {{ walletChainId }}
           </span>
         </span>
-        <Button v-if="!plan" size="sm" :disabled="busy" @click="prepare">
+        <Button v-if="!plan && !createUncertain" size="sm" :disabled="busy" @click="prepare">
           {{ checking ? 'Checking the wallet…' : preparing ? 'Building the block…' : label }}
         </Button>
         <Button variant="ghost" size="sm" :disabled="busy" @click="walletForget()">
@@ -452,6 +570,26 @@ watch(
          do it again. The button says which step it will repeat, because "try
          again" on its own leaves the user wondering whether it is about to
          re-sign something that already went through. -->
+    <div
+      v-if="createUncertain"
+      class="grid gap-2 rounded-md border border-warning/50 bg-warning/10 p-2.5 text-xs"
+    >
+      <p class="font-semibold text-warning">
+        Outcome unknown — do not sign a second HTLC create yet
+      </p>
+      <p class="text-muted-foreground">
+        Syrius did not confirm whether the previous create block was published. Signing again before
+        checking the chain can lock a second lot of ZNN under the same hashlock. Search the chain
+        first (or paste the HTLC id from Syrius history below).
+      </p>
+      <div>
+        <Button variant="outline" size="sm" :disabled="busy" @click="searchChainForCreate">
+          <RotateCwIcon />
+          {{ searchingChain ? 'Searching Zenon…' : 'Search Zenon for your HTLC' }}
+        </Button>
+      </div>
+    </div>
+
     <div v-if="error" class="grid gap-2">
       <!-- Not shown when the sync box above already says this: checkSync()
            throws the exact sentence it just put in sync.problems, and a
@@ -460,7 +598,7 @@ watch(
            twice on one card. The retry button still belongs here regardless
            of which one explains the failure. -->
       <p v-if="!sync || sync.ok" class="text-xs text-destructive">{{ error }}</p>
-      <div>
+      <div v-if="!createUncertain">
         <Button variant="outline" size="sm" :disabled="busy || walletSending" @click="retry">
           <RotateCwIcon />
           {{ plan ? 'Try signing again' : `Try again — ${label.toLowerCase()}` }}

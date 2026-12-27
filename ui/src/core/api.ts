@@ -59,11 +59,33 @@ export const api = {
 
   refresh: (id: string, settings: Settings) => wasmCall<Swap>('refresh', {id, settings}),
 
-  redeem: (id: string, destAddr: string, settings: Settings) =>
-    wasmCall<Swap>('redeem', {id, destAddr, settings}),
+  redeem: (
+    id: string,
+    destAddr: string,
+    settings: Settings,
+    opts?: {feeRate?: number; confirmHighFee?: boolean},
+  ) =>
+    wasmCall<Swap>('redeem', {
+      id,
+      destAddr,
+      ...(opts?.feeRate && opts.feeRate > 0 ? {feeRate: opts.feeRate} : {}),
+      ...(opts?.confirmHighFee ? {confirmHighFee: true} : {}),
+      settings,
+    }),
 
-  refund: (id: string, destAddr: string, settings: Settings) =>
-    wasmCall<Swap>('refund', {id, destAddr, settings}),
+  refund: (
+    id: string,
+    destAddr: string,
+    settings: Settings,
+    opts?: {feeRate?: number; confirmHighFee?: boolean},
+  ) =>
+    wasmCall<Swap>('refund', {
+      id,
+      destAddr,
+      ...(opts?.feeRate && opts.feeRate > 0 ? {feeRate: opts.feeRate} : {}),
+      ...(opts?.confirmHighFee ? {confirmHighFee: true} : {}),
+      settings,
+    }),
 
   verifyZenon: (id: string, htlcId: string, settings: Settings) =>
     wasmCall<{swap: Swap; error?: string}>('zenon', {id, htlcId, settings}),

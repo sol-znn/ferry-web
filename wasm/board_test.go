@@ -1012,3 +1012,86 @@ func TestBoardTimesMustBePlausible(t *testing.T) {
 		t.Errorf("a post created before the board existed was accepted: %v", err)
 	}
 }
+
+// Inbound board events and posts are bounded before signature/JSON/ECDSA work
+// so one stranger's bloated post cannot monopolise the WASM module lock.
+func TestReadPostAndValidateEnforceBounds(t *testing.T) {
+	// 1. ReadPost refuses oversized content and tag bloat BEFORE verifyEvent.
+	if _, err := ReadPost(nil, "mainnet", time.Now()); err == nil {
+		t.Fatal("ReadPost accepted nil event")
+	}
+	hugeContent := &NostrEvent{
+		Kind:    boardKind,
+		Content: strings.Repeat("a", maxPostContentBytes+1),
+	}
+	if _, err := ReadPost(hugeContent, "mainnet", time.Now()); err == nil || !strings.Contains(err.Error(), "payload") {
+		t.Fatalf("ReadPost did not refuse oversized content before verifyEvent: %v", err)
+	}
+	manyTags := &NostrEvent{
+		Kind:    boardKind,
+		Content: "{}",
+		Tags:    make([][]string, maxPostTags+1),
+	}
+	if _, err := ReadPost(manyTags, "mainnet", time.Now()); err == nil || !strings.Contains(err.Error(), "tags") {
+		t.Fatalf("ReadPost did not refuse excessive tags: %v", err)
+	}
+	wideTag := &NostrEvent{
+		Kind:    boardKind,
+		Content: "{}",
+		Tags:    [][]string{make([]string, maxPostTagElems+1)},
+	}
+	if _, err := ReadPost(wideTag, "mainnet", time.Now()); err == nil || !strings.Contains(err.Error(), "elements") {
+		t.Fatalf("ReadPost did not refuse wide tag: %v", err)
+	}
+	bigTagVal := &NostrEvent{
+		Kind:    boardKind,
+		Content: "{}",
+		Tags:    [][]string{{"d", strings.Repeat("x", maxPostTagBytes+1)}},
+	}
+	if _, err := ReadPost(bigTagVal, "mainnet", time.Now()); err == nil || !strings.Contains(err.Error(), "exceed") {
+		t.Fatalf("ReadPost did not refuse oversized tag bytes: %v", err)
+	}
+
+	// 2. BoardPost.validate caps proofs count, duplicate schemes, and field lengths.
+	for name, breakIt := range map[string]func(*BoardPost){
+		"too many proofs": func(p *BoardPost) {
+			p.Proofs = []WalletProof{
+				{Scheme: ProofBTC, Address: "bc1q", Sig: "aa"},
+				{Scheme: ProofZNN, Address: "z1q", Sig: "bb"},
+				{Scheme: "extra", Address: "x", Sig: "cc"},
+			}
+		},
+		"duplicate proof scheme": func(p *BoardPost) {
+			p.Proofs = []WalletProof{
+				{Scheme: ProofBTC, Address: "bc1q", Sig: "aa"},
+				{Scheme: ProofBTC, Address: "bc1q", Sig: "bb"},
+			}
+		},
+		"empty proof scheme": func(p *BoardPost) {
+			p.Proofs = []WalletProof{{Scheme: "", Address: "bc1q", Sig: "aa"}}
+		},
+		"overlong proof sig": func(p *BoardPost) {
+			p.Proofs = []WalletProof{{Scheme: ProofBTC, Address: "bc1q", Sig: strings.Repeat("A", maxProofSigLen+1)}}
+		},
+		"overlong proof pubkey": func(p *BoardPost) {
+			p.Proofs = []WalletProof{{Scheme: ProofZNN, Address: "z1q", PubKey: strings.Repeat("a", maxProofPubKeyLen+1)}}
+		},
+		"overlong proof address": func(p *BoardPost) {
+			p.Proofs = []WalletProof{{Scheme: ProofBTC, Address: strings.Repeat("a", maxPostBtcAddrLen+1)}}
+		},
+		"overlong zenonAmt": func(p *BoardPost) {
+			p.ZenonAmt = strings.Repeat("1", maxPostZenonAmtLen+1)
+		},
+		"overlong btcAddr": func(p *BoardPost) {
+			p.BtcAddr = strings.Repeat("a", maxPostBtcAddrLen+1)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			post := samplePost("abcd1234")
+			breakIt(&post)
+			if err := post.validate(); err == nil {
+				t.Fatalf("validate() accepted %s", name)
+			}
+		})
+	}
+}

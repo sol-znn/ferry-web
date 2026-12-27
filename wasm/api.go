@@ -598,9 +598,11 @@ func handleRefresh(ctx context.Context, a *API, body []byte) (any, error) {
 }
 
 type spendReq struct {
-	ID       string   `json:"id"`
-	DestAddr string   `json:"destAddr"`
-	Settings Settings `json:"settings"`
+	ID             string   `json:"id"`
+	DestAddr       string   `json:"destAddr"`
+	FeeRate        float64  `json:"feeRate,omitempty"`
+	ConfirmHighFee bool     `json:"confirmHighFee,omitempty"`
+	Settings       Settings `json:"settings"`
 }
 
 func handleRedeem(ctx context.Context, a *API, body []byte) (any, error) {
@@ -609,7 +611,10 @@ func handleRedeem(ctx context.Context, a *API, body []byte) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	sw, err := mgr.Redeem(ctx, req.ID, req.DestAddr)
+	sw, err := mgr.RedeemWith(ctx, req.ID, req.DestAddr, SpendOptions{
+		FeeRate:        req.FeeRate,
+		ConfirmHighFee: req.ConfirmHighFee,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -622,7 +627,10 @@ func handleRefund(ctx context.Context, a *API, body []byte) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	sw, err := mgr.Refund(ctx, req.ID, req.DestAddr)
+	sw, err := mgr.RefundWith(ctx, req.ID, req.DestAddr, SpendOptions{
+		FeeRate:        req.FeeRate,
+		ConfirmHighFee: req.ConfirmHighFee,
+	})
 	if err != nil {
 		return nil, err
 	}

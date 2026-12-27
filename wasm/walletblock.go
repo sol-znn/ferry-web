@@ -282,6 +282,24 @@ func planCreate(ctx context.Context, mgr *Manager, sw *Swap, from string, mom *z
 			"computed from the Bitcoin contract's locktime, so refresh the swap first")
 	}
 	expiration := mom.Timestamp + int64(sw.Zenon.ExpirationSeconds)
+	nowUnix := time.Now().UTC().Unix()
+	maxFromMom := mom.Timestamp + int64(MaxZenonCreateLock/time.Second)
+	maxFromClock := nowUnix + int64(MaxZenonCreateLock/time.Second)
+	if expiration > maxFromMom || expiration > maxFromClock {
+		return fmt.Errorf("an HTLC created now would expire at %s, more than %s from now "+
+			"(or from the latest momentum time %s); refusing to lock your ZNN for that long",
+			utcTime(expiration), MaxZenonCreateLock, utcTime(mom.Timestamp))
+	}
+	if sw.LockTime > 0 && sw.LockTime > nowUnix+int64(MaxCounterpartyLock/time.Second) {
+		return fmt.Errorf("the counterparty's Bitcoin locktime (%s) is more than %s away; "+
+			"refusing to lock your ZNN against an excessive timelock",
+			utcTime(sw.LockTime), MaxCounterpartyLock)
+	}
+	if expiration > nowUnix+int64(longLockWarnThreshold/time.Second) {
+		plan.Warnings = append(plan.Warnings, fmt.Sprintf(
+			"This HTLC locks your ZNN until %s (%s from now), longer than the usual 48h.",
+			utcTime(expiration), time.Duration(expiration-nowUnix)*time.Second))
+	}
 	want := zenonVerifyParams(sw)
 	if want.MaxExpiration > 0 && expiration > want.MaxExpiration {
 		return fmt.Errorf("an HTLC created now would expire at %s, and this leg is the "+

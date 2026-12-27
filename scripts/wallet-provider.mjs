@@ -490,5 +490,115 @@ section("forgetting revokes something real");
   );
 }
 
+//
+section("uncertain send outcomes are typed and preserve late hashes");
+
+{
+  // Definite not-sent codes remain plain Errors (safe to retry).
+  for (const code of [4001, 4100, 4200, -32600, -32601, -32602]) {
+    stubProvider({ sendThrows: { code, message: `code ${code}` } });
+    let err = null;
+    try {
+      await wallet.sendAccountBlock(BLOCK);
+    } catch (e) {
+      err = e;
+    }
+    ok(
+      `code ${code} is NOT an UncertainSendError`,
+      err instanceof Error && !wallet.isUncertainSendError(err),
+      String(err),
+    );
+  }
+}
+
+{
+  // Ambiguous codes (4900, -32603) and missing-hash replies become UncertainSendError.
+  for (const code of [4900, -32603]) {
+    stubProvider({ sendThrows: { code, message: `ambiguous ${code}` } });
+    let err = null;
+    try {
+      await wallet.sendAccountBlock(BLOCK);
+    } catch (e) {
+      err = e;
+    }
+    ok(
+      `code ${code} IS an UncertainSendError`,
+      err instanceof wallet.UncertainSendError &&
+        wallet.isUncertainSendError(err) &&
+        err.message === `ambiguous ${code}`,
+      String(err),
+    );
+  }
+
+  stubProvider({ sendResult: { signedTransaction: { hash: "b".repeat(64) } } });
+  let missingHashErr = null;
+  try {
+    await wallet.sendAccountBlock(BLOCK);
+  } catch (e) {
+    missingHashErr = e;
+  }
+  ok(
+    "reply missing hash IS an UncertainSendError",
+    wallet.isUncertainSendError(missingHashErr),
+    String(missingHashErr),
+  );
+}
+
+{
+  // Timeout rejects with UncertainSendError AND attaches `late` that delivers
+  // the hash if the user finishes approving in the still-open Syrius window.
+  let resolveLate;
+  stubProvider({
+    methods: {
+      sendAccountBlock() {
+        return new Promise((r) => {
+          resolveLate = r;
+        });
+      },
+    },
+  });
+  let timeoutErr = null;
+  try {
+    await wallet.sendAccountBlock(BLOCK, { timeoutMs: 25 });
+  } catch (e) {
+    timeoutErr = e;
+  }
+  ok(
+    "timeout rejects with UncertainSendError",
+    wallet.isUncertainSendError(timeoutErr) && Boolean(timeoutErr?.late),
+    String(timeoutErr),
+  );
+  resolveLate({ hash: "d".repeat(64), block: { ...BLOCK, height: 99 } });
+  const lateResult = await timeoutErr.late;
+  ok(
+    "late wallet approval delivers hash and signed block on err.late",
+    lateResult?.hash === "d".repeat(64) && lateResult?.signed?.height === 99,
+    JSON.stringify(lateResult),
+  );
+}
+
+{
+  // Late rejection after timeout resolves err.late cleanly to null (no unhandledRejection).
+  let rejectLate;
+  stubProvider({
+    methods: {
+      sendAccountBlock() {
+        return new Promise((_, rej) => {
+          rejectLate = rej;
+        });
+      },
+    },
+  });
+  let timeoutErr = null;
+  try {
+    await wallet.sendAccountBlock(BLOCK, { timeoutMs: 25 });
+  } catch (e) {
+    timeoutErr = e;
+  }
+  rejectLate({ code: 4001, message: "late decline" });
+  const lateResult = await timeoutErr.late;
+  ok("late rejection resolves err.late to null", lateResult === null);
+}
+
 console.log(fails === 0 ? "\nall checks passed" : `\n${fails} FAILED`);
 process.exit(fails === 0 ? 0 : 1);

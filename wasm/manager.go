@@ -149,6 +149,22 @@ func wholeHours(secs, btcSecs int, isInitiatorLeg bool) int {
 // real swap and keeps the locktime inside the range nLockTime can carry.
 const maxLockHours = 24 * 365
 
+// MaxCounterpartyLock caps how far in the future a counterparty's Bitcoin
+// contract locktime may be when audited. Without an upper bound, a hostile
+// counterparty could send a contract locked for years and cause this side (as
+// initiator) to lock ZNN for years + 24h in answer to it.
+const MaxCounterpartyLock = 7 * 24 * time.Hour
+
+// MaxZenonCreateLock caps how far in the future our own Zenon HTLC expiration
+// may land, measured from BOTH the latest momentum timestamp and the local
+// clock (allowing 24h initiator gap + 24h headroom above MaxCounterpartyLock).
+const MaxZenonCreateLock = 9 * 24 * time.Hour
+
+// longLockWarnThreshold is the remaining locktime above which AuditContract
+// and planCreate emit an explicit warning because the lock exceeds the usual
+// 48-hour initiator default.
+const longLockWarnThreshold = 72 * time.Hour
+
 func legOwner(isInitiators bool) string {
 	if isInitiators {
 		return "initiator's"
@@ -494,6 +510,11 @@ func (m *Manager) AuditContract(id, contractHex string) (*Swap, error) {
 		"which is the %s leg",
 		sw.ContractAddr, time.Unix(details.LockTime, 0).UTC().Format(time.RFC3339),
 		remaining.Truncate(time.Minute), legOwner(sw.BitcoinLegIsInitiators()))
+	if remaining > longLockWarnThreshold {
+		sw.log("WARNING: counterparty Bitcoin locktime is %s away (longer than the usual 48h); "+
+			"if this swap stalls, funds remain locked until %s",
+			remaining.Truncate(time.Minute), time.Unix(details.LockTime, 0).UTC().Format(time.RFC3339))
+	}
 	if sw.ZenonHtlcIsOurs() && sw.Zenon.ExpirationSeconds > 0 && sw.Zenon.HtlcID == "" {
 		sw.log("create your Zenon HTLC with an expiry of %ds (%dh) so it lands on the correct "+
 			"side of this contract's locktime",
@@ -516,6 +537,12 @@ func auditLegOrdering(sw *Swap, btcLockTime int64, remaining time.Duration) erro
 		return fmt.Errorf("contract locktime is only %s away, under the %s minimum needed to "+
 			"act on it; refuse it and ask the counterparty to rebuild with a longer timelock",
 			remaining.Truncate(time.Minute), MinLegRemaining)
+	}
+	if remaining > MaxCounterpartyLock {
+		return fmt.Errorf("contract locktime is %s away, above the %s maximum this tool will "+
+			"accept; refusing so your coins cannot be locked for an excessive period. Ask the "+
+			"counterparty to rebuild with a shorter timelock",
+			remaining.Truncate(time.Minute), MaxCounterpartyLock)
 	}
 	if sw.BitcoinLegIsInitiators() {
 		// Their Bitcoin contract is the long leg and our Zenon HTLC goes under
@@ -670,10 +697,34 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*Swap, error) {
 			feeRate, err := backend.FeeRate(ctx, 6)
 			if err != nil {
 				feeRate = 2.0
+			} else if rerr := checkServerFeeRate(feeRate); rerr != nil {
+				const cappedNote = "server fee estimate exceeded automatic cap; pre-signing refund at fallback rate instead"
+				if !loggedOnce(sw, cappedNote) {
+					sw.log("%s", cappedNote)
+				}
+				feeRate = fallbackFeeRate
 			}
 			refund, err := BuildRefund(sw.Contract, *sw.Funding, sw.Key, sw.DestAddr, feeRate, params)
+			if err == nil && exceedsAutoFeeShare(refund.Fee, sw.Funding.Value) {
+				if capped := capFeeRateForShare(sw.Funding.Value, refund.VSize); capped > 0 {
+					if smaller, serr := BuildRefund(sw.Contract, *sw.Funding, sw.Key, sw.DestAddr, capped, params); serr == nil {
+						const shareNote = "server fee estimate exceeded 25% of contract value; capped pre-signed refund fee"
+						if !loggedOnce(sw, shareNote) {
+							sw.log("%s", shareNote)
+						}
+						refund = smaller
+					} else {
+						refund, err = nil, serr
+					}
+				} else {
+					refund, err = nil, fmt.Errorf("even minimum relay fee exceeds 25%% of the %d sat output", sw.Funding.Value)
+				}
+			}
 			if err != nil {
-				sw.log("could not pre-sign refund: %v", err)
+				const failNote = "could not pre-sign refund within automatic fee caps; retry later or use Recover"
+				if !loggedOnce(sw, failNote) {
+					sw.log("%s", failNote)
+				}
 			} else {
 				sw.RefundTx = refund
 				sw.log("refund transaction pre-signed (%s, %d sat fee); it becomes broadcastable at %s",
@@ -1133,8 +1184,24 @@ const fundingMismatchNote = "the funding output pays a script that is NOT this s
 	"contract on this record is not the one that was funded; nothing is offered against this " +
 	"funding. If the contract was replaced, restore the one that was funded from a recovery file"
 
+// SpendOptions controls explicit user overrides on Redeem / Refund fees.
+type SpendOptions struct {
+	// FeeRate, when > 0, overrides the Esplora server's estimate with an
+	// explicit user-chosen sat/vB rate (still bounded by maxFeeRate).
+	FeeRate float64
+	// ConfirmHighFee acknowledges a server-quoted fee that consumes more than
+	// 25% of the contract output (never set by Auto Mode).
+	ConfirmHighFee bool
+}
+
 // Redeem claims a contract by revealing the secret, then broadcasts it.
 func (m *Manager) Redeem(ctx context.Context, id, destAddr string) (*Swap, error) {
+	return m.RedeemWith(ctx, id, destAddr, SpendOptions{})
+}
+
+// RedeemWith claims a contract with optional explicit fee-rate or high-fee
+// confirmation overrides.
+func (m *Manager) RedeemWith(ctx context.Context, id, destAddr string, opts SpendOptions) (*Swap, error) {
 	backend := m.Chain
 	sw, err := m.Store.Load(id)
 	if err != nil {
@@ -1193,13 +1260,26 @@ func (m *Manager) Redeem(ctx context.Context, id, destAddr string) (*Swap, error
 	if err := bindFunding(ctx, backend, sw, params); err != nil {
 		return nil, fmt.Errorf("not redeeming: %w", err)
 	}
-	feeRate, err := backend.FeeRate(ctx, 3)
-	if err != nil {
-		feeRate = 2.0
+	feeRate := opts.FeeRate
+	fromServer := feeRate <= 0
+	if fromServer {
+		var ferr error
+		feeRate, ferr = backend.FeeRate(ctx, 3)
+		if ferr != nil {
+			feeRate = 2.0
+		}
+		if err := checkServerFeeRate(feeRate); err != nil {
+			return nil, err
+		}
 	}
 	spend, err := BuildRedeem(sw.Contract, *sw.Funding, sw.Key, sw.Secret, destAddr, feeRate, params)
 	if err != nil {
 		return nil, err
+	}
+	if fromServer {
+		if err := checkServerSpendFee(feeRate, spend, sw.Funding.Value, opts.ConfirmHighFee); err != nil {
+			return nil, err
+		}
 	}
 	txid, err := backend.Broadcast(ctx, spend.RawHex)
 	if err != nil {
@@ -1223,6 +1303,12 @@ func (m *Manager) Redeem(ctx context.Context, id, destAddr string) (*Swap, error
 // Refund broadcasts the timelocked reclaim. It rebuilds the transaction at
 // current fee rates if one was not pre-signed.
 func (m *Manager) Refund(ctx context.Context, id, destAddr string) (*Swap, error) {
+	return m.RefundWith(ctx, id, destAddr, SpendOptions{})
+}
+
+// RefundWith broadcasts the timelocked reclaim with optional explicit fee-rate
+// or high-fee confirmation overrides.
+func (m *Manager) RefundWith(ctx context.Context, id, destAddr string, opts SpendOptions) (*Swap, error) {
 	backend := m.Chain
 	sw, err := m.Store.Load(id)
 	if err != nil {
@@ -1256,17 +1342,34 @@ func (m *Manager) Refund(ctx context.Context, id, destAddr string) (*Swap, error
 	}
 	// The pre-signed refund, when there is one, was built to this same address
 	// the moment funding appeared — the only address it could have been built
-	// to, now that one cannot be swapped out from under it.
+	// to, now that one cannot be swapped out from under it. An explicit user
+	// FeeRate rebuilds at that rate instead.
 	spend := sw.RefundTx
-	if spend == nil {
-		feeRate, err := backend.FeeRate(ctx, 6)
+	if opts.FeeRate > 0 {
+		spend, err = BuildRefund(sw.Contract, *sw.Funding, sw.Key, destAddr, opts.FeeRate, params)
 		if err != nil {
+			return nil, err
+		}
+	} else if spend == nil {
+		feeRate, ferr := backend.FeeRate(ctx, 6)
+		if ferr != nil {
 			feeRate = 2.0
+		}
+		if err := checkServerFeeRate(feeRate); err != nil {
+			return nil, err
 		}
 		spend, err = BuildRefund(sw.Contract, *sw.Funding, sw.Key, destAddr, feeRate, params)
 		if err != nil {
 			return nil, err
 		}
+		if err := checkServerSpendFee(feeRate, spend, sw.Funding.Value, opts.ConfirmHighFee); err != nil {
+			return nil, err
+		}
+	} else if !opts.ConfirmHighFee && exceedsAutoFeeShare(spend.Fee, sw.Funding.Value) {
+		pct := float64(spend.Fee) * 100 / float64(sw.Funding.Value)
+		return nil, fmt.Errorf("pre-signed refund fee of %d sat (%.1f%% of the %d sat output) "+
+			"exceeds the 25%% automatic cap; tick high-fee confirmation or enter an explicit fee rate "+
+			"if you intend to pay that much", spend.Fee, pct, sw.Funding.Value)
 	}
 
 	txid, err := backend.Broadcast(ctx, spend.RawHex)

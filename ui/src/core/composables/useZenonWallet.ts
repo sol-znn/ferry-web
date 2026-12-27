@@ -49,6 +49,29 @@ const sending = ref(false)
 const error = ref('')
 
 /**
+ * Swaps whose latest `htlc.Create` wallet send ended with an unknown outcome
+ * (timeout, missing hash, or ambiguous wallet error). Kept at module scope so
+ * navigating away and back while a wallet prompt is still open never re-enables
+ * a blind second create that would double-lock ZNN under the same hashlock.
+ */
+const uncertainCreates = ref<Record<string, boolean>>({})
+
+function isCreateUncertain(swapId: string): boolean {
+  return uncertainCreates.value[swapId] === true
+}
+
+function markCreateUncertain(swapId: string) {
+  uncertainCreates.value = {...uncertainCreates.value, [swapId]: true}
+}
+
+function clearCreateUncertain(swapId: string) {
+  if (!uncertainCreates.value[swapId]) return
+  const next = {...uncertainCreates.value}
+  delete next[swapId]
+  uncertainCreates.value = next
+}
+
+/**
  * Bumped whenever the wallet tells us something about itself has changed.
  *
  * A prepared block is built for one account on one chain. If either moves, that
@@ -209,11 +232,14 @@ export function useZenonWallet() {
     return {address: address.value, chainId: chainId.value, nodeUrl: nodeUrl.value}
   }
 
-  async function send(block: ZenonAccountBlock): Promise<ZenonSendResult> {
+  async function send(
+    block: ZenonAccountBlock,
+    opts?: {timeoutMs?: number},
+  ): Promise<ZenonSendResult> {
     error.value = ''
     sending.value = true
     try {
-      return await sendAccountBlock(block)
+      return await sendAccountBlock(block, opts)
     } catch (err) {
       error.value = err instanceof Error ? err.message : String(err)
       throw err
@@ -238,6 +264,9 @@ export function useZenonWallet() {
     sending: readonly(sending),
     error: readonly(error),
     epoch: readonly(epoch),
+    isCreateUncertain,
+    markCreateUncertain,
+    clearCreateUncertain,
     identity,
     connect,
     forget,

@@ -129,6 +129,37 @@ const contractIn = ref('')
 const htlcIn = ref('')
 const secretIn = ref('')
 const destIn = ref('')
+const spendFeeRate = ref('')
+const confirmHighFee = ref(false)
+
+watch([() => props.swap.id, () => props.swap.funding?.value, spendFeeRate], () => {
+  confirmHighFee.value = false
+})
+
+const highFeeWarning = computed(() => {
+  const c = unlockCost.value
+  const fundingValue = props.swap.funding?.value ?? 0
+  if (!c || fundingValue <= 0) return ''
+  if (c.feeRate > 500) {
+    return `The Bitcoin node quoted ${c.feeRate.toFixed(2)} sat/vB (above the 500 sat/vB automatic cap). Enter an explicit sat/vB fee rate below if you intend to broadcast.`
+  }
+  const fee = props.swap.leg === 'send' ? c.refund.fee : c.redeem.fee
+  if (fee * 4 > fundingValue) {
+    const pct = ((fee * 100) / fundingValue).toFixed(1)
+    return `Current fee (${sats(fee)}, ${pct}% of ${sats(fundingValue)} at ${c.feeRate.toFixed(2)} sat/vB) exceeds the 25% automatic cap.`
+  }
+  return ''
+})
+
+function parsedSpendFee(): number | undefined {
+  const raw = spendFeeRate.value.trim()
+  if (!raw) return undefined
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new Error('Fee rate must be a positive number of sat/vB (or leave blank for auto).')
+  }
+  return n
+}
 
 // A verification result describes one HTLC id at one moment; leaving it on the
 // card would keep showing "verified" beside a leg since re-checked and refused.
@@ -1662,6 +1693,35 @@ async function downloadRecovery() {
         </p>
       </Note>
 
+      <!-- High-fee confirmation / explicit fee-rate override when a server
+           quote exceeds the automatic ceiling or 25% of the contract value. -->
+      <div
+        v-if="
+          (canRedeem || canRefund) &&
+          (highFeeWarning || error.includes('automatic cap') || error.includes('automatic ceiling'))
+        "
+        class="grid gap-2 rounded-md border border-warning/50 bg-warning/10 p-3 text-xs"
+      >
+        <p class="font-semibold text-warning">
+          {{ highFeeWarning || 'Bitcoin fee exceeds the automatic safety cap.' }}
+        </p>
+        <div class="flex flex-wrap items-center gap-3">
+          <label
+            v-if="!(unlockCost && unlockCost.feeRate > 500) && !error.includes('automatic ceiling')"
+            class="flex cursor-pointer items-center gap-2"
+          >
+            <input v-model="confirmHighFee" type="checkbox" class="shrink-0" />
+            <span>I checked the fee above and explicitly want to broadcast at this fee</span>
+          </label>
+          <Input
+            v-model="spendFeeRate"
+            inputmode="decimal"
+            placeholder="explicit sat/vB"
+            class="h-8 w-36 font-mono text-xs tabular-nums"
+          />
+        </div>
+      </div>
+
       <!-- Actions, loudest first: the one thing this swap can do now, then the
            ones that are always available. -->
       <div class="flex flex-wrap gap-2">
@@ -1675,7 +1735,11 @@ async function downloadRecovery() {
           @click="
             runAndTell(
               'redeemed the Bitcoin contract, which publishes the preimage on Bitcoin',
-              () => api.redeem(swap.id, destForSpend, settings),
+              () =>
+                api.redeem(swap.id, destForSpend, settings, {
+                  feeRate: parsedSpendFee(),
+                  confirmHighFee,
+                }),
             )
           "
         >
@@ -1687,7 +1751,10 @@ async function downloadRecovery() {
           :disabled="chainBlocked || !destForSpend"
           @click="
             runAndTell('refunded the Bitcoin contract — this swap is over', () =>
-              api.refund(swap.id, destForSpend, settings),
+              api.refund(swap.id, destForSpend, settings, {
+                feeRate: parsedSpendFee(),
+                confirmHighFee,
+              }),
             )
           "
         >
