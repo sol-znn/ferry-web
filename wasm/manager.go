@@ -442,7 +442,7 @@ func (m *Manager) RecordFundingIntent(id string) (*Swap, error) {
 	}
 	now := time.Now().UTC()
 	sw.FundingIntentAt = &now
-	sw.log("opened Bitcoin wallet to fund %s; contract is now frozen against changes", sw.ContractAddr)
+	sw.log("prepared Bitcoin wallet funding for %s; contract is now frozen against changes", sw.ContractAddr)
 	if err := m.Store.Save(sw); err != nil {
 		return nil, err
 	}

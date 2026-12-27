@@ -658,7 +658,7 @@ async function take(
     // which says nothing about what this side's should be — Go derives that from
     // the role, and the ordering that actually matters is enforced against the
     // real contract rather than against a number copied out of an advertisement.
-    session.pendingTrade.value = {
+    const trade = {
       leg: otherLeg(post.side),
       role: otherRole(post.role),
       amountSats,
@@ -669,6 +669,8 @@ async function take(
       postId: post.id,
       peer: listing.author,
     }
+    session.pendingTrade.value = trade
+    session.setAgreedTrade(trade)
     session.say('sys', `Waiting for the other side to accept your take on post ${post.id}.`)
     return room
   } catch (e) {
@@ -721,7 +723,7 @@ async function accept_(inbound: InboundTake): Promise<boolean> {
       inbound.take.amountSats && inbound.take.amountSats > 0
         ? inbound.take.amountSats
         : post.post.amountSats
-    session.pendingTrade.value = {
+    const trade = {
       leg: post.post.side,
       role: post.post.role,
       amountSats,
@@ -732,6 +734,8 @@ async function accept_(inbound: InboundTake): Promise<boolean> {
       postId: post.post.id,
       peer: inbound.from,
     }
+    session.pendingTrade.value = trade
+    session.setAgreedTrade(trade)
 
     // And the author's own addresses back the other way, so the exchange is
     // complete the moment a take is accepted and neither side has to ask.

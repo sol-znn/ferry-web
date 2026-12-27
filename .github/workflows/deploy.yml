@@ -113,6 +113,10 @@ jobs:
         working-directory: ui
         run: npm run dates
 
+      - name: Board token and session guard checks
+        working-directory: ui
+        run: npm run board
+
       - name: Relay delivery checks
         working-directory: ui
         run: npm run relay:delivery

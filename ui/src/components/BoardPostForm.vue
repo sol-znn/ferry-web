@@ -14,7 +14,7 @@ import InfoTip from './InfoTip.vue'
 import Note from './Note.vue'
 import {formatRate} from '@/core/board'
 import {chainLabel, chainList, chainsForPost, type ChainId} from '@/core/chains'
-import {btc} from '@/core/format'
+import {btc, tokenName} from '@/core/format'
 import {useBoardIdentity} from '@/core/composables/useBoardIdentity'
 import {useChainProofs} from '@/core/composables/useChainProofs'
 import {useSettings} from '@/core/composables/useSettings'
@@ -127,6 +127,8 @@ const rewriting = computed(() => {
   }
   return was
 })
+
+const assetLabel = computed(() => tokenName(form.zenonToken))
 
 const rate = computed(() => {
   const znn = Number(form.zenonAmt)
@@ -275,8 +277,8 @@ function submit() {
         >
           <SelectTrigger><SelectValue /></SelectTrigger>
           <SelectContent>
-            <SelectItem value="send">I pay Bitcoin, I receive ZNN</SelectItem>
-            <SelectItem value="receive">I pay ZNN, I receive Bitcoin</SelectItem>
+            <SelectItem value="send">I pay Bitcoin, I receive {{ assetLabel }}</SelectItem>
+            <SelectItem value="receive">I pay {{ assetLabel }}, I receive Bitcoin</SelectItem>
           </SelectContent>
         </Select>
       </div>
@@ -344,7 +346,9 @@ function submit() {
             aria-label="Token standard — blank is ZNN"
           />
         </div>
-        <p class="font-mono text-xs text-muted-foreground">{{ formatRate(rate) }} ZNN/BTC</p>
+        <p class="font-mono text-xs text-muted-foreground">
+          {{ formatRate(rate) }} {{ assetLabel }}/BTC
+        </p>
       </div>
 
       <div class="grid gap-2 sm:col-span-2">

@@ -86,7 +86,7 @@ const soon = computed(
       <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
         <span class="font-mono text-sm">{{ btc(post.amountSats) }}</span>
         <ArrowRightLeftIcon class="size-3 shrink-0 text-muted-foreground" />
-        <span class="font-mono text-sm">{{ displayZenonAmt }} {{ assetLabel }}</span>
+        <span class="font-mono text-sm break-all">{{ displayZenonAmt }} {{ assetLabel }}</span>
         <span v-if="isZnn" class="font-mono text-xs text-muted-foreground">
           {{ formatRate(rate(post)) }} ZNN/BTC
         </span>
@@ -102,6 +102,10 @@ const soon = computed(
           {{ timeLeft(post, nowMs) }}
         </span>
       </div>
+
+      <p v-if="!isZnn" class="font-mono text-xs break-all text-warning">
+        Not ZNN — {{ post.zenonToken }}
+      </p>
 
       <p v-if="post.note" class="text-xs break-words text-muted-foreground">{{ post.note }}</p>
     </div>

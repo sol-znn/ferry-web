@@ -13,6 +13,7 @@ import {fileURLToPath, pathToFileURL} from 'node:url'
 const here = dirname(fileURLToPath(import.meta.url))
 const fmt = await import(pathToFileURL(resolve(here, '../ui/src/core/format.ts')).href)
 const board = await import(pathToFileURL(resolve(here, '../ui/src/core/board.ts')).href)
+const guards = await import(pathToFileURL(resolve(here, '../ui/src/core/session-guards.ts')).href)
 
 let fails = 0
 const ok = (label, cond, detail = '') => {
@@ -112,6 +113,122 @@ ok(
   'sell-znn best-rate sort puts lowest ZNN first and non-ZNN strictly last',
   sellSorted.map((l) => l.post.id).join(',') === 'sell-low,sell-high,sell-fake',
   sellSorted.map((l) => l.post.id).join(','),
+)
+
+console.log('\nboard drift, session auto-attach, and chain fingerprint redaction')
+const agreed = {
+  leg: 'send',
+  role: 'participant',
+  amountSats: 100_000,
+  zenonAmount: '1200',
+  zenonToken: '',
+}
+ok(
+  'identical form (including 1200.00 and explicit ZNN_ZTS) has no board drift',
+  guards.computeBoardDrift(agreed, {
+    leg: 'send',
+    role: 'participant',
+    amountSats: '100000',
+    zenonAmount: '1200.00',
+    zenonToken: fmt.ZNN_ZTS,
+  }).length === 0,
+)
+const amtDrift = guards.computeBoardDrift(agreed, {
+  leg: 'send',
+  role: 'participant',
+  amountSats: '100000',
+  zenonAmount: '1',
+  zenonToken: '',
+})
+ok(
+  'altered Zenon amount on the form flags board drift even without a decoded offer',
+  amtDrift.length === 1 && amtDrift[0].label === 'Zenon amount' && amtDrift[0].actual === '1',
+  JSON.stringify(amtDrift),
+)
+const multiDrift = guards.computeBoardDrift(agreed, {
+  leg: 'receive',
+  role: 'initiator',
+  amountSats: '50000',
+  zenonAmount: '1200',
+  zenonToken: FAKE_ZTS,
+})
+ok(
+  'altered leg, role, sats, and token are all flagged',
+  multiDrift.length === 4,
+  JSON.stringify(multiDrift),
+)
+
+const baseAttach = {
+  sessionActive: true,
+  sessionSwapId: '',
+  currentRoomId: 'room-bob',
+  hasDecodedOffer: false,
+  decodedFrom: '',
+  sessionOfferRaw: '',
+  sessionOfferRoomId: '',
+  hasAgreedBoardTrade: true,
+  agreedBoardRoomId: 'room-bob',
+  hasBoardDrift: false,
+}
+ok('board trade on matching unattached room auto-attaches', guards.shouldAutoAttachSession(baseAttach))
+ok(
+  'third-party pasted offer does NOT auto-attach to board peer session',
+  !guards.shouldAutoAttachSession({
+    ...baseAttach,
+    hasDecodedOffer: true,
+    decodedFrom: 'swapoffer1:carol',
+    sessionOfferRaw: '',
+    sessionOfferRoomId: '',
+  }),
+)
+ok(
+  'offer delivered by same session room auto-attaches',
+  guards.shouldAutoAttachSession({
+    ...baseAttach,
+    hasDecodedOffer: true,
+    decodedFrom: 'swapoffer1:bob',
+    sessionOfferRaw: 'swapoffer1:bob',
+    sessionOfferRoomId: 'room-bob',
+  }),
+)
+ok(
+  'offer from a previous session room does NOT auto-attach to a new room',
+  !guards.shouldAutoAttachSession({
+    ...baseAttach,
+    currentRoomId: 'room-new',
+    hasDecodedOffer: true,
+    decodedFrom: 'swapoffer1:bob',
+    sessionOfferRaw: 'swapoffer1:bob',
+    sessionOfferRoomId: 'room-bob',
+  }),
+)
+ok(
+  'board trade from a previous room does NOT auto-attach to a new room',
+  !guards.shouldAutoAttachSession({...baseAttach, currentRoomId: 'room-new'}),
+)
+ok(
+  'already-attached session never auto-attaches a second swap',
+  !guards.shouldAutoAttachSession({...baseAttach, sessionSwapId: 'existing-swap'}),
+)
+ok(
+  'board trade with unconfirmed drift does NOT auto-attach',
+  !guards.shouldAutoAttachSession({...baseAttach, hasBoardDrift: true}),
+)
+
+const sanitized = guards.sanitizeChainForPeer({
+  btcNetwork: 'mainnet',
+  btcError: 'GET http://192.168.1.50:3000/blocks/tip/height: connection refused',
+  znnError: 'dial ws://secret-node.lan:35998: timeout',
+})
+ok(
+  'sanitizeChainForPeer strips private node URLs from both error fields',
+  sanitized.btcError === 'unavailable' && sanitized.znnError === 'unavailable',
+  JSON.stringify(sanitized),
+)
+const cleanChain = guards.sanitizeChainForPeer({btcNetwork: 'mainnet', znnChainId: 1})
+ok(
+  'sanitizeChainForPeer leaves clean fingerprints untouched',
+  cleanChain.btcError === undefined && cleanChain.znnError === undefined && cleanChain.znnChainId === 1,
 )
 
 console.log(fails === 0 ? '\nall checks passed' : `\n${fails} FAILED`)

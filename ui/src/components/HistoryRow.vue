@@ -5,7 +5,7 @@ import {Address, Badge, Button} from 'nom-ui'
 import type {BadgeVariants} from 'nom-ui'
 import SwapCard from './SwapCard.vue'
 import {api, download} from '@/core/api'
-import {sats, stamp, tokenName} from '@/core/format'
+import {sats, stamp, tokenFullName} from '@/core/format'
 import type {Swap} from '@/types'
 
 /**
@@ -115,7 +115,7 @@ async function remove() {
  *  card's own `trade` so the line and the card it opens agree. */
 const trade = computed(() => {
   const amount = props.swap.zenon?.amountDisplay
-  const token = tokenName(props.swap.zenon?.tokenStandard)
+  const token = tokenFullName(props.swap.zenon?.tokenStandard)
   const zside = amount ? `${amount} ${token}` : token
   return props.swap.leg === 'send'
     ? {from: sats(props.swap.amountSats), to: zside}

@@ -143,7 +143,7 @@ const missing = computed(() => missingChains(chainsForPost(post.value), props.pr
       <div class="flex flex-wrap items-baseline gap-x-4 gap-y-1">
         <span class="font-mono text-sm">{{ btc(post.amountSats) }}</span>
         <ArrowRightLeftIcon class="size-3 shrink-0 text-muted-foreground" />
-        <span class="font-mono text-sm">{{ displayZenonAmt }} {{ assetLabel }}</span>
+        <span class="font-mono text-sm break-all">{{ displayZenonAmt }} {{ assetLabel }}</span>
         <span v-if="isZnn" class="font-mono text-xs text-muted-foreground">
           {{ formatRate(rate(post)) }} ZNN/BTC
           <span class="opacity-70">· {{ formatRate(satsPerZnn(post)) }} sat/ZNN</span>
