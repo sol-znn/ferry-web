@@ -256,6 +256,9 @@ export interface DecodedOffer {
 export interface RecoveryFile {
   swapId: string
   network: string
+  leg?: Leg
+  role?: Role
+  amountSats?: number
   contractHex: string
   contractAddr: string
   lockTime: number
@@ -266,6 +269,8 @@ export interface RecoveryFile {
   secretHex?: string
   presignedRefundHex?: string
   presignedRefundTxid?: string
+  redeemTxid?: string
+  redeemAttemptTxid?: string
   README: string[]
 }
 

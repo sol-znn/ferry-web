@@ -27,11 +27,13 @@ import (
 // it is to pin what happens when the answers are WRONG, which is the case a live
 // backend cannot be asked to produce.
 type stubBackend struct {
-	utxos      []chain.UTXO
-	outspend   chain.Outspend
-	rawTx      map[string]string
-	feeRate    float64
-	feeRateErr error
+	utxos        []chain.UTXO
+	onUTXOs      func()
+	outspend     chain.Outspend
+	rawTx        map[string]string
+	feeRate      float64
+	feeRateErr   error
+	broadcastErr error
 	// txStatus answers TxStatus per txid. Absent means the transaction is known
 	// but unconfirmed, which is the state a freshly broadcast funding is in and
 	// the one the depth tracking has to handle without inventing a height.
@@ -45,6 +47,9 @@ type stubBackend struct {
 func (s *stubBackend) TipHeight(context.Context) (int64, error) { return 100, nil }
 
 func (s *stubBackend) AddressUTXOs(context.Context, string) ([]chain.UTXO, error) {
+	if s.onUTXOs != nil {
+		s.onUTXOs()
+	}
 	return s.utxos, nil
 }
 
@@ -80,6 +85,9 @@ func (s *stubBackend) BlockHashAt(_ context.Context, height int64) (string, erro
 
 func (s *stubBackend) Broadcast(_ context.Context, raw string) (string, error) {
 	s.broadcasts++
+	if s.broadcastErr != nil {
+		return "", s.broadcastErr
+	}
 	tx, err := DecodeRawTx(raw)
 	if err != nil {
 		return "", err
@@ -2424,6 +2432,126 @@ func TestSecretRevealingRedeemGates(t *testing.T) {
 		t.Fatalf("mainnet Redeem with valid faster target: got=%+v err=%v broadcasts=%d", got, err, esploraBroadcasts)
 	}
 
+	// Empty Network is treated as mainnet (refuses ErrNoFeeEstimate), while
+	// explicit test network (regtest) allows ErrNoFeeEstimate 2.0 sat/vB floor.
+	feeResp = `{}`
+	swEmptyNet := &Swap{
+		ID: "aa1100000000000e", Network: "", Role: RoleInitiator, Leg: LegReceive,
+		State: StateFunded, Key: redeemKey, Secret: secret, SecretHash: hash, AmountSats: 400_000,
+		Contract: mainContract, ContractAddr: mainAddr.String(), DestAddr: mainDest,
+		LockTime: lockSafe,
+		Funding: &FundingOutput{
+			TxID: mainTxID, Vout: 0, Value: 400_000, Confirmed: true,
+			BlockHeight: 100, Confirmations: 2, PkScriptHex: hex.EncodeToString(mainPK),
+		},
+	}
+	_ = mMain.Store.Save(swEmptyNet)
+	if _, err := mMain.Redeem(t.Context(), swEmptyNet.ID, ""); err == nil || !errors.Is(err, chain.ErrNoFeeEstimate) {
+		t.Fatalf("empty-network Redeem with empty /fee-estimates = %v, want ErrNoFeeEstimate refusal", err)
+	}
+	swRegFee, pkRegFee := mkSwap("aa1100000000000f", RoleInitiator, lockSafe, StateFunded,
+		&FundingOutput{Vout: 0, Value: 400_000, Confirmed: true, BlockHeight: 100, Confirmations: 2})
+	rawRegFee, txidRegFee := fundingTxPaying(t, pkRegFee, 400_000)
+	swRegFee.Funding.TxID = txidRegFee
+	bRegFee := &stubBackend{
+		feeRateErr: chain.ErrNoFeeEstimate,
+		utxos:      []chain.UTXO{{TxID: txidRegFee, Vout: 0, Value: 400_000, Status: chain.Status{Confirmed: true, BlockHeight: 100}}},
+		rawTx:      map[string]string{txidRegFee: rawRegFee},
+	}
+	mRegFee := newManager(t, bRegFee)
+	_ = mRegFee.Store.Save(swRegFee)
+	if got, err := mRegFee.Redeem(t.Context(), swRegFee.ID, ""); err != nil || got.State != StateRedeemed || bRegFee.broadcasts != 1 {
+		t.Fatalf("regtest Redeem with ErrNoFeeEstimate failed: got=%+v err=%v broadcasts=%d", got, err, bRegFee.broadcasts)
+	}
+
+	// 9b. Second RedeemBlockerAt check AFTER chain round-trip: clock crosses
+	// into RedeemSafetyMargin while AddressUTXOs is in flight -> refused with
+	// 0 broadcasts.
+	curTime := now
+	swRace, pkRace := mkSwap("aa11000000000010", RoleInitiator, now.Add(RedeemSafetyMargin+5*time.Minute).Unix(), StateFunded,
+		&FundingOutput{Vout: 0, Value: 400_000, Confirmed: true, BlockHeight: 100, Confirmations: 2})
+	rawRace, txidRace := fundingTxPaying(t, pkRace, 400_000)
+	swRace.Funding.TxID = txidRace
+	bRace := &stubBackend{
+		feeRate: 2,
+		utxos:   []chain.UTXO{{TxID: txidRace, Vout: 0, Value: 400_000, Status: chain.Status{Confirmed: true, BlockHeight: 100}}},
+		rawTx:   map[string]string{txidRace: rawRace},
+		onUTXOs: func() { curTime = curTime.Add(10 * time.Minute) },
+	}
+	mRace := newManager(t, bRace)
+	mRace.now = func() time.Time { return curTime }
+	_ = mRace.Store.Save(swRace)
+	if _, err := mRace.Redeem(t.Context(), swRace.ID, ""); err == nil || !strings.Contains(err.Error(), "safety margin") {
+		t.Fatalf("Redeem missed safety-margin expiry occurring during chain round-trip: %v", err)
+	}
+	if bRace.broadcasts != 0 {
+		t.Fatalf("post-round-trip safety-margin refusal broadcast %d tx", bRace.broadcasts)
+	}
+
+	// 9c. Failed broadcast records latest attempt on RedeemTx (updating on
+	// retry at higher fee), leaves State=StateFunded, exports redeemAttemptTxid
+	// (NOT redeemTxid) in handleRecovery, and offline Rebuild STILL requires
+	// consent when timelock risk applies.
+	swFail, pkFail := mkSwap("aa11000000000011", RoleInitiator, lockSafe, StateFunded,
+		&FundingOutput{Vout: 0, Value: 400_000, Confirmed: true, BlockHeight: 100, Confirmations: 2})
+	rawFail, txidFail := fundingTxPaying(t, pkFail, 400_000)
+	swFail.Funding.TxID = txidFail
+	bFail := &stubBackend{
+		feeRate:      5,
+		broadcastErr: errors.New("broadcast rejected (400)"),
+		utxos:        []chain.UTXO{{TxID: txidFail, Vout: 0, Value: 400_000, Status: chain.Status{Confirmed: true, BlockHeight: 100}}},
+		rawTx:        map[string]string{txidFail: rawFail},
+	}
+	mFail := newManager(t, bFail)
+	_ = mFail.Store.Save(swFail)
+	if _, err := mFail.Redeem(t.Context(), swFail.ID, ""); err == nil || !strings.Contains(err.Error(), "400") {
+		t.Fatalf("first failed broadcast returned %v, want 400 error", err)
+	}
+	after1, _ := mFail.Store.Load(swFail.ID)
+	if after1.State != StateFunded || after1.RedeemTx == nil {
+		t.Fatalf("failed broadcast left state=%q redeemTx=%+v", after1.State, after1.RedeemTx)
+	}
+	firstAttemptID := after1.RedeemTx.TxID
+	// Retry at a higher fee rate: must overwrite RedeemTx with the newer attempt.
+	bFail.feeRate = 50
+	if _, err := mFail.Redeem(t.Context(), swFail.ID, ""); err == nil {
+		t.Fatal("second failed broadcast unexpectedly succeeded")
+	}
+	after2, _ := mFail.Store.Load(swFail.ID)
+	if after2.State != StateFunded || after2.RedeemTx == nil || after2.RedeemTx.TxID == firstAttemptID {
+		t.Fatalf("retry did not update RedeemTx to latest attempt: first=%q second=%+v", firstAttemptID, after2.RedeemTx)
+	}
+	// Move locktime into the last hour and verify handleRecovery + Rebuild keep
+	// all risk checks (must NOT treat failed attempt as proven secret publication).
+	failContractPast, _ := BuildContract(refundKey.PKH, redeemKey.PKH, lockPast, hash)
+	failAddrPast, _ := ContractAddress(failContractPast, params)
+	failPKPast, _ := contractPkScript(failContractPast, params)
+	after2.Contract = failContractPast
+	after2.ContractAddr = failAddrPast.String()
+	after2.LockTime = lockPast
+	after2.Funding.PkScriptHex = hex.EncodeToString(failPKPast)
+	if err := mFail.Store.Save(after2); err != nil {
+		t.Fatalf("Save after2: %v", err)
+	}
+	failAPI := &API{Store: mFail.Store}
+	failBody, _ := json.Marshal(map[string]any{"id": swFail.ID})
+	failRecRaw, err := handleRecovery(t.Context(), failAPI, failBody)
+	if err != nil {
+		t.Fatalf("handleRecovery failed-attempt: %v", err)
+	}
+	failRec := failRecRaw.(map[string]any)
+	if _, hasConfirmed := failRec["redeemTxid"]; hasConfirmed {
+		t.Fatalf("failed broadcast exported redeemTxid (switches off Rebuild risk checks): %+v", failRec)
+	}
+	if failRec["redeemAttemptTxid"] != after2.RedeemTx.TxID {
+		t.Fatalf("failed broadcast did not export redeemAttemptTxid=%q: %+v", after2.RedeemTx.TxID, failRec)
+	}
+	failRecJSON, _ := json.Marshal(failRec)
+	if _, err := Rebuild(RebuildRequest{File: string(failRecJSON), FeeRate: 25}); err == nil ||
+		!strings.Contains(err.Error(), "redeem withheld") || !strings.Contains(err.Error(), after2.RedeemTx.TxID) {
+		t.Fatalf("Rebuild on failed-attempt file bypassed risk check or omitted attempt txid: %v", err)
+	}
+
 	// 10. Refresh timelock-reached log message branches on RedeemRevealsSecret().
 	swRefInit, pkRI := mkSwap("aa1100000000000b", RoleInitiator, lockPast, StateFunded,
 		&FundingOutput{Vout: 0, Value: 400_000, Confirmed: true, BlockHeight: 100, Confirmations: 1})
@@ -2630,10 +2758,11 @@ func TestRecoveryReadmeByLegAndPostLocktimeRebuild(t *testing.T) {
 		t.Fatalf("short-funded initiator Rebuild with consent: res=%+v err=%v", resS, err)
 	}
 
-	// Fee-bumping a stuck redeem: save a real swap with RedeemTx set so
-	// handleRecovery ITSELF populates redeemTxid; Rebuild requires an explicit
-	// fee rate and then builds immediately with FEE-BUMP REPLACEMENT REDEEM warning.
+	// Fee-bumping a stuck redeem: save a real swap with StateRedeemed + RedeemTx
+	// set so handleRecovery ITSELF populates redeemTxid; Rebuild requires an
+	// explicit fee rate and then builds immediately with FEE-BUMP REPLACEMENT REDEEM warning.
 	bumpSw, _ := api.Store.Load("aa22000000000002")
+	bumpSw.State = StateRedeemed
 	bumpSw.RedeemTx = &SpendResult{TxID: strings.Repeat("aa", 32), Fee: 600, VSize: 300, Value: 399_400}
 	if err := api.Store.Save(bumpSw); err != nil {
 		t.Fatalf("Save bumpSw: %v", err)

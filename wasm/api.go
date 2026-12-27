@@ -973,7 +973,11 @@ func handleRecovery(_ context.Context, a *API, body []byte) (any, error) {
 		rec["presignedRefundTxid"] = sw.RefundTx.TxID
 	}
 	if sw.RedeemTx != nil {
-		rec["redeemTxid"] = sw.RedeemTx.TxID
+		if sw.State == StateRedeemed {
+			rec["redeemTxid"] = sw.RedeemTx.TxID
+		} else {
+			rec["redeemAttemptTxid"] = sw.RedeemTx.TxID
+		}
 	}
 	if sw.Zenon.HtlcID != "" {
 		rec["zenonHtlcId"] = sw.Zenon.HtlcID

@@ -267,7 +267,8 @@ async function rebuild() {
           </InfoTip>
         </CardTitle>
         <p class="text-sm text-muted-foreground">
-          Every field is optional — leave them blank and the file's own values are used.
+          Leave destination or preimage blank to use the file's values; fee-bump and risky-redeem
+          rebuilds require an explicit fee rate.
         </p>
       </CardHeader>
       <CardContent class="grid gap-4">
@@ -296,7 +297,7 @@ async function rebuild() {
               id="r-fee"
               v-model="feeRate"
               inputmode="decimal"
-              placeholder="blank = 2"
+              placeholder="blank = 2 (required for fee-bump / overrides)"
               class="font-mono tabular-nums"
             />
           </div>

@@ -26,6 +26,15 @@ type Manager struct {
 	Chain   chain.Backend
 	Znn     *znn.Client
 	Network string
+	// now overrides time.Now in tests; nil means time.Now.
+	now func() time.Time
+}
+
+func (m *Manager) nowTime() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
 }
 
 // CreateParams are the inputs for starting a new swap.
@@ -1163,7 +1172,7 @@ func (m *Manager) Redeem(ctx context.Context, id, destAddr string) (*Swap, error
 	// The participant's redeem is the opposite case and is not held: their
 	// secret came off the counterparty's Zenon unlock and is public already, so
 	// taking whatever the contract holds costs nothing further.
-	if reason, blocker := sw.RedeemBlockerAt(time.Now()); reason != "" {
+	if reason, blocker := sw.RedeemBlockerAt(m.nowTime()); reason != "" {
 		if reason == "short" {
 			return nil, fmt.Errorf("the contract holds %d sat but %d sat was agreed, and redeeming "+
 				"it would publish your secret -- which is what lets the counterparty unlock the "+
@@ -1207,20 +1216,23 @@ func (m *Manager) Redeem(ctx context.Context, id, destAddr string) (*Swap, error
 		if err := checkFundingOnChainFor(ctx, backend, sw, commitConfirmations, "publishing your secret"); err != nil {
 			return nil, fmt.Errorf("not redeeming: %w", err)
 		}
-		if reason, blocker := sw.RedeemBlockerAt(time.Now()); reason != "" {
+		if reason, blocker := sw.RedeemBlockerAt(m.nowTime()); reason != "" {
 			return nil, fmt.Errorf("not redeeming: %s", blocker)
 		}
 	}
 	feeRate, err := backend.FeeRate(ctx, 3)
 	if err != nil || feeRate <= 0 {
-		// On mainnet, never broadcast a secret-revealing redeem without a live
-		// near-target fee estimate: a low fallback rate during a fee spike can
-		// leave the redeem unconfirmed past the locktime after publishing the
-		// secret. On test networks (regtest/signet/testnet) where Esplora often
-		// returns an empty fee-estimate map (ErrNoFeeEstimate), allow the 2.0
-		// sat/vB floor while still refusing real transport/node errors.
+		// On mainnet (including an empty Network, which NetworkParams treats
+		// as mainnet), never broadcast a secret-revealing redeem without a
+		// live near-target fee estimate: a low fallback rate during a fee
+		// spike can leave the redeem unconfirmed past the locktime after
+		// publishing the secret. On explicit test networks (regtest/signet/
+		// testnet) where Esplora often returns an empty fee-estimate map
+		// (ErrNoFeeEstimate), allow the 2.0 sat/vB floor while still refusing
+		// real transport/node errors.
+		isMainnet := sw.Network == "" || sw.Network == "mainnet"
 		if sw.RedeemRevealsSecret() {
-			if err != nil && errors.Is(err, chain.ErrNoFeeEstimate) && sw.Network != "mainnet" {
+			if err != nil && errors.Is(err, chain.ErrNoFeeEstimate) && !isMainnet {
 				feeRate = 2.0
 				sw.log("Bitcoin test network (%s) returned no fee estimate; using %.1f sat/vB floor",
 					sw.Network, feeRate)
@@ -1241,10 +1253,12 @@ func (m *Manager) Redeem(ctx context.Context, id, destAddr string) (*Swap, error
 	if err != nil {
 		return nil, err
 	}
-	// Persist the signed redeem attempt BEFORE broadcasting on a secret-revealing
-	// leg so if the broadcast relays but the HTTP reply times out, the recovery
-	// file still carries redeemTxid and knows the secret may already be public.
-	if sw.RedeemRevealsSecret() && sw.RedeemTx == nil {
+	// Persist the latest signed redeem attempt BEFORE broadcasting on a
+	// secret-revealing leg so if the broadcast relays but the HTTP reply times
+	// out, the recovery file records redeemAttemptTxid for the user to inspect
+	// on an explorer. State remains StateFunded until Broadcast succeeds so a
+	// failed broadcast is NOT treated as proven secret publication.
+	if sw.RedeemRevealsSecret() {
 		sw.RedeemTx = spend
 		sw.log("broadcasting redeem %s (%d sat fee at %.2f sat/vB)", spend.TxID, spend.Fee, feeRate)
 		if serr := m.Store.Save(sw); serr != nil {

@@ -1886,7 +1886,10 @@ async function downloadRecovery() {
           <DataRow v-if="swap.refundTx" label="pre-signed refund">
             <Address :address="swap.refundTx.txid" wrap />
           </DataRow>
-          <DataRow v-if="swap.redeemTx" label="redeem tx">
+          <DataRow
+            v-if="swap.redeemTx"
+            :label="swap.state === 'redeemed' ? 'redeem tx' : 'last redeem attempt'"
+          >
             <Address :address="swap.redeemTx.txid" wrap />
           </DataRow>
         </DataList>
