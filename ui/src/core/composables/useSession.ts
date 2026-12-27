@@ -650,7 +650,9 @@ async function receive(ev: NostrEvent, acceptEvent: AcceptEvent) {
       break
     case 'zenon':
       await applyValue(`their Zenon HTLC ${short(msg.htlcId)}`, async () => {
-        const r = await api.verifyZenon(swapId.value, msg.htlcId ?? '', settings.value)
+        const r = await api.verifyZenon(swapId.value, msg.htlcId ?? '', settings.value, {
+          fromPeer: true,
+        })
         if (r.error) throw new Error(r.error)
         return r
       })

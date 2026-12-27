@@ -386,6 +386,9 @@ func planUnlock(ctx context.Context, mgr *Manager, sw *Swap, from string,
 			"publishes the preimage, which is what lets the counterparty take your Bitcoin — so " +
 			"check the HTLC really holds the agreed token, amount and expiry first")
 	}
+	if mismatch := mgr.checkZenonVerdictChain(ctx, sw); mismatch != "" {
+		return fmt.Errorf("not unlocking: %s", mismatch)
+	}
 	// The stored verdict is as old as the last check, and a record can carry
 	// one from a release with a laxer rule. So the entry is read again now and
 	// held to today's expectations, immediately before the preimage is packed

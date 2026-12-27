@@ -385,6 +385,11 @@ type VerifyParams struct {
 	// It applies when the Zenon leg is the INITIATOR's, which must outlive the
 	// participant's Bitcoin leg.
 	MinExpiration int64
+	// OrderingUncheckable, when non-empty, says why the timelock-ordering
+	// check could not run yet (for example, the Bitcoin contract has not been
+	// built yet). Treated as an incomplete check rather than a silent pass, so
+	// VerifyPending stays true until the contract exists and verification runs.
+	OrderingUncheckable string
 }
 
 // incompleteCheck marks a refusal in which every problem was a check that could
@@ -494,6 +499,10 @@ func (c *Client) Verify(info *HtlcInfo, want VerifyParams) error {
 				left.Truncate(time.Second), utc(info.ExpirationTime), utc(want.Now),
 				want.MinRemaining))
 		}
+	}
+	if want.OrderingUncheckable != "" {
+		problems = append(problems, want.OrderingUncheckable)
+		incomplete++
 	}
 	if want.MaxExpiration > 0 && info.ExpirationTime > want.MaxExpiration {
 		problems = append(problems, fmt.Sprintf(

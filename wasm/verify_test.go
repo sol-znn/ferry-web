@@ -431,6 +431,7 @@ func TestIncomingHtlcNeedsARecipientAndAnAmount(t *testing.T) {
 	sw := &Swap{
 		ID: "abcdef0123456700", Network: "regtest", Role: RoleInitiator, Leg: LegSend,
 		State: StateFunded, SecretHash: hash, AmountSats: 400_000,
+		Contract: []byte{0x01},
 		LockTime: time.Now().Add(48 * time.Hour).Unix(),
 		Zenon:    ZenonLeg{PeerAddress: f03Attacker, AmountDisplay: "10"},
 	}
@@ -586,6 +587,7 @@ func TestStaleVerdictsDoNotUnlock(t *testing.T) {
 	complete := &Swap{
 		ID: "abcdef0123456755", Network: "regtest", Role: RoleInitiator, Leg: LegSend,
 		State: StateFunded, Key: mustKey(t), Secret: secret, SecretHash: hash, AmountSats: 400_000,
+		Contract: []byte{0x01},
 		LockTime: time.Now().Add(48 * time.Hour).Unix(),
 		Zenon: ZenonLeg{SelfAddress: f03Mine, PeerAddress: f03Attacker, AmountDisplay: "10",
 			HtlcID: f03HtlcID, Verified: true},
@@ -761,5 +763,248 @@ func TestOfferZenonFieldsAreValidatedAtDecode(t *testing.T) {
 		if _, err := DecodeOffer(enc); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+// Covers the three verification-integrity guarantees:
+//  1. F-340fedf50c: verifying a counterparty HTLC before the Bitcoin contract
+//     exists cannot succeed (stays pending because ordering cannot run), and
+//     SetCounterpartyPKH clears any pre-existing Verified verdict when the
+//     contract is built; load also withdraws pre-upgrade pre-contract verdicts.
+//  2. F-052bcd50be: peer-supplied HTLC ids are refused when ZenonHtlcIsOurs,
+//     failing candidates cannot overwrite a verified/previously-verified/own
+//     HTLC id, and committed verified HTLCs cannot be replaced by peers.
+//  3. X-c626ec7f66: VerifyZenon, FindZenonHtlc, and Refresh refuse when
+//     sw.Network != m.Network, and switching the Zenon node to a different
+//     chain (chainIdentifier or genesis hash) withdraws Verified on Refresh
+//     and blocks planUnlock.
+func TestZenonVerificationIntegrity(t *testing.T) {
+	secret, hash, _ := NewSecret()
+	const (
+		goodID  = "1010101010101010101010101010101010101010101010101010101010101010"
+		decoyID = "2020202020202020202020202020202020202020202020202020202020202020"
+		altID   = "3030303030303030303030303030303030303030303030303030303030303030"
+	)
+	now := time.Now().Unix()
+
+	chainID := uint64(1)
+	genesisHash := strings.Repeat("aa", 32)
+	goodExp := now + 30*3600
+	goodAmt := "1000000000"
+
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any               `json:"id"`
+			Method string            `json:"method"`
+			Params []json.RawMessage `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		reply := func(res any) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": res})
+		}
+		switch req.Method {
+		case "embedded.htlc.getById":
+			var id string
+			if len(req.Params) > 0 {
+				_ = json.Unmarshal(req.Params[0], &id)
+			}
+			switch id {
+			case goodID:
+				reply(map[string]any{
+					"id": goodID, "timeLocked": f03Attacker, "hashLocked": f03Mine,
+					"tokenStandard": znn.ZnnTokenStandard, "amount": goodAmt,
+					"expirationTime": goodExp, "hashType": 1, "keyMaxSize": 32,
+					"hashLock": base64.StdEncoding.EncodeToString(hash),
+				})
+			case decoyID:
+				// Decoy with same hashlock & payee, but 1 base unit (fails amount check).
+				reply(map[string]any{
+					"id": decoyID, "timeLocked": f03Attacker, "hashLocked": f03Mine,
+					"tokenStandard": znn.ZnnTokenStandard, "amount": "1",
+					"expirationTime": goodExp, "hashType": 1, "keyMaxSize": 32,
+					"hashLock": base64.StdEncoding.EncodeToString(hash),
+				})
+			case altID:
+				// Valid second HTLC to test committed peer replacement refusal.
+				reply(map[string]any{
+					"id": altID, "timeLocked": f03Attacker, "hashLocked": f03Mine,
+					"tokenStandard": znn.ZnnTokenStandard, "amount": "1000000000",
+					"expirationTime": goodExp, "hashType": 1, "keyMaxSize": 32,
+					"hashLock": base64.StdEncoding.EncodeToString(hash),
+				})
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0", "id": req.ID,
+					"error": map[string]any{"code": -32000, "message": "data non existent"},
+				})
+			}
+		case "ledger.getFrontierMomentum":
+			reply(map[string]any{"timestamp": now, "height": 100, "hash": strings.Repeat("ff", 32), "chainIdentifier": chainID})
+		case "ledger.getMomentumsByHeight":
+			reply(map[string]any{"list": []map[string]any{{"height": 1, "hash": genesisHash, "timestamp": now - 1000, "chainIdentifier": chainID}}})
+		case "embedded.token.getByZts":
+			reply(map[string]any{"tokenStandard": znn.ZnnTokenStandard, "decimals": 8, "symbol": "ZNN"})
+		default:
+			reply(nil)
+		}
+	}))
+	t.Cleanup(node.Close)
+
+	m := newManager(t, &stubBackend{feeRate: 2})
+	m.Znn = znn.New(node.URL)
+
+	// 1a. F-340fedf50c: participant send-leg swap WITHOUT counterparty PKH (no
+	// contract yet): verifying a short-expiry HTLC (now+3h < LockTime+2h) MUST
+	// fail as incomplete/pending (Verified=false, VerifyPending=true).
+	goodExp = now + 3*3600
+	sw, err := m.Create(CreateParams{
+		Role: RoleParticipant, Leg: LegSend, AmountSats: 100_000,
+		DestAddr: regtestDest, SecretHashHex: hex.EncodeToString(hash),
+		ZenonSelfAddress: f03Mine, ZenonPeerAddress: f03Attacker, ZenonAmount: "10",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	got, _, verr := m.VerifyZenonFromPeer(t.Context(), sw.ID, goodID)
+	if verr == nil || !znn.CheckIncomplete(verr) {
+		t.Fatalf("pre-contract VerifyZenon err = %v, want incomplete check", verr)
+	}
+	if got.Zenon.Verified || !got.Zenon.VerifyPending {
+		t.Fatalf("pre-contract state: verified=%v pending=%v, want false/true",
+			got.Zenon.Verified, got.Zenon.VerifyPending)
+	}
+
+	// 1b. Pre-upgrade swap that somehow persisted Verified=true with no Contract:
+	// Store.Load must withdraw Verified immediately, and SetCounterpartyPKH must
+	// also clear Verified & mark VerifyPending=true when building the contract.
+	preUpgrade := &Swap{
+		ID: "dd01000000000001", Network: "regtest", Role: RoleParticipant, Leg: LegSend,
+		State: StateAwaitingFunding, Key: mustKey(t), SecretHash: hash,
+		AmountSats: 100_000, DestAddr: regtestDest, LockTime: now + 24*3600,
+		Zenon: ZenonLeg{
+			SelfAddress: f03Mine, PeerAddress: f03Attacker, AmountDisplay: "10",
+			TokenStandard: znn.ZnnTokenStandard, HtlcID: goodID, Verified: true,
+		},
+	}
+	if err := m.Store.Save(preUpgrade); err != nil {
+		t.Fatalf("Save preUpgrade: %v", err)
+	}
+	loadedPre, _ := m.Store.Load(preUpgrade.ID)
+	if loadedPre.Zenon.Verified || !loadedPre.Zenon.VerifyPending {
+		t.Fatalf("Load did not withdraw pre-contract Verified: verified=%v pending=%v",
+			loadedPre.Zenon.Verified, loadedPre.Zenon.VerifyPending)
+	}
+	peerKey := mustKey(t)
+	built, err := m.SetCounterpartyPKH(sw.ID, hex.EncodeToString(peerKey.PKH))
+	if err != nil {
+		t.Fatalf("SetCounterpartyPKH: %v", err)
+	}
+	if built.Zenon.Verified || !built.Zenon.VerifyPending {
+		t.Fatalf("SetCounterpartyPKH left bad verdict state: verified=%v pending=%v",
+			built.Zenon.Verified, built.Zenon.VerifyPending)
+	}
+	// Now re-verifying the short-expiry HTLC fails HARD on leg ordering!
+	if _, _, verr := m.VerifyZenon(t.Context(), sw.ID, goodID); verr == nil || znn.CheckIncomplete(verr) {
+		t.Fatalf("post-contract VerifyZenon of short-expiry HTLC = %v, want hard ordering refusal", verr)
+	}
+
+	// 2. F-052bcd50be: once goodID passes full verification (with chain identity
+	// recorded), a failing decoy id from the peer CANNOT overwrite HtlcID, even
+	// after goodID later falls under 2h remaining and loses Verified! And once
+	// funded, even a different valid altID from the peer is refused.
+	goodExp = now + 30*3600
+	verSw, _, verr := m.VerifyZenon(t.Context(), sw.ID, goodID)
+	if verr != nil || !verSw.Zenon.Verified || verSw.Zenon.VerifiedChainID != 1 || verSw.Zenon.VerifiedAnchorHash != genesisHash {
+		t.Fatalf("VerifyZenon valid HTLC: sw=%+v err=%v", verSw, verr)
+	}
+	if _, _, verr := m.VerifyZenonFromPeer(t.Context(), sw.ID, decoyID); verr == nil {
+		t.Fatal("VerifyZenonFromPeer accepted failing decoyID over verified goodID")
+	}
+	afterDecoy, _ := m.Store.Load(sw.ID)
+	if afterDecoy.Zenon.HtlcID != goodID || !afterDecoy.Zenon.Verified {
+		t.Fatalf("failing decoyID clobbered verified swap: %+v", afterDecoy.Zenon)
+	}
+	// Even if goodID drops under 2h and a re-check clears Verified, VerifiedHtlcID
+	// still blocks decoyID from overwriting goodID.
+	goodExp = now + 1800
+	_, _, _ = m.VerifyZenon(t.Context(), sw.ID, goodID)
+	if _, _, verr := m.VerifyZenonFromPeer(t.Context(), sw.ID, decoyID); verr == nil {
+		t.Fatal("VerifyZenonFromPeer accepted decoyID after Verified cleared on goodID")
+	}
+	afterDecoy2, _ := m.Store.Load(sw.ID)
+	if afterDecoy2.Zenon.HtlcID != goodID {
+		t.Fatalf("decoyID overwrote previously-verified goodID: got %q", afterDecoy2.Zenon.HtlcID)
+	}
+	// Restore goodExp, verify, mark funded, and ensure peer cannot swap to altID.
+	goodExp = now + 30*3600
+	verSw, _, verr = m.VerifyZenon(t.Context(), sw.ID, goodID)
+	if verr != nil || !verSw.Zenon.Verified {
+		t.Fatalf("re-verify goodID: err=%v", verr)
+	}
+	verSw.Funding = &FundingOutput{TxID: strings.Repeat("55", 32), Vout: 0, Value: 100_000, Confirmed: true}
+	verSw.Secret = secret
+	if err := m.Store.Save(verSw); err != nil {
+		t.Fatalf("Save funded: %v", err)
+	}
+	if _, _, verr := m.VerifyZenonFromPeer(t.Context(), sw.ID, altID); verr == nil {
+		t.Fatal("VerifyZenonFromPeer replaced committed verified HTLC with altID")
+	}
+	// Peer-supplied HTLC id on our own leg (ZenonHtlcIsOurs) must be refused outright.
+	ownLeg, _ := m.Create(CreateParams{
+		Role: RoleInitiator, Leg: LegReceive, AmountSats: 100_000,
+		DestAddr: regtestDest, ZenonSelfAddress: f03Mine, ZenonPeerAddress: f03Attacker, ZenonAmount: "10",
+	})
+	if _, _, verr := m.VerifyZenonFromPeer(t.Context(), ownLeg.ID, decoyID); verr == nil ||
+		!strings.Contains(verr.Error(), "you create the Zenon HTLC") {
+		t.Fatalf("VerifyZenonFromPeer on own leg = %v, want own-leg refusal", verr)
+	}
+
+	// 3. X-c626ec7f66: cross-network VerifyZenon, FindZenonHtlc, and Refresh are
+	// refused when m.Network != sw.Network; and switching the Zenon node to a
+	// different chain (chainIdentifier or genesis hash) blocks planUnlock and
+	// causes Refresh to withdraw Verified.
+	wrongNetMgr := &Manager{Store: m.Store, Chain: &stubBackend{feeRate: 2}, Znn: m.Znn, Network: "mainnet"}
+	if _, _, err := wrongNetMgr.VerifyZenon(t.Context(), sw.ID, goodID); err == nil || !strings.Contains(err.Error(), "switch network") {
+		t.Fatalf("cross-network VerifyZenon = %v, want switch network refusal", err)
+	}
+	if _, _, err := wrongNetMgr.FindZenonHtlc(t.Context(), sw.ID); err == nil || !strings.Contains(err.Error(), "switch network") {
+		t.Fatalf("cross-network FindZenonHtlc = %v, want switch network refusal", err)
+	}
+	if _, err := wrongNetMgr.Refresh(t.Context(), sw.ID); err == nil || !strings.Contains(err.Error(), "switch network") {
+		t.Fatalf("cross-network Refresh = %v, want switch network refusal", err)
+	}
+
+	// Switch the Zenon node to chain 69 (same Network="regtest", different Zenon chain):
+	// planUnlock must refuse, and Refresh must withdraw Verified!
+	chainID = 69
+	plan := &walletBlockPlan{Action: "unlock", Block: newWalletBlock(69, f03Mine)}
+	if err := planUnlock(t.Context(), m, verSw, f03Mine, plan); err == nil || !strings.Contains(err.Error(), "chain 1") {
+		t.Fatalf("planUnlock allowed unlocking after Zenon node switched chain: %v", err)
+	}
+	refreshed, err := m.Refresh(t.Context(), sw.ID)
+	if err != nil {
+		t.Fatalf("Refresh after Zenon chain switch: %v", err)
+	}
+	if refreshed.Zenon.Verified || !refreshed.Zenon.VerifyPending {
+		t.Fatalf("Refresh did not withdraw Verified after Zenon chain switch: verified=%v pending=%v",
+			refreshed.Zenon.Verified, refreshed.Zenon.VerifyPending)
+	}
+
+	// Also verify genesis-hash mismatch when ChainIdentifier is identical (e.g. two devnets both chain 69).
+	chainID = 69
+	genesisHash = strings.Repeat("bb", 32)
+	verSw2, _, verr := m.VerifyZenon(t.Context(), sw.ID, goodID)
+	if verr != nil || !verSw2.Zenon.Verified || verSw2.Zenon.VerifiedAnchorHash != strings.Repeat("bb", 32) {
+		t.Fatalf("VerifyZenon on devnet A: sw=%+v err=%v", verSw2, verr)
+	}
+	genesisHash = strings.Repeat("cc", 32) // switched to devnet B, still chain 69!
+	refreshed2, err := m.Refresh(t.Context(), sw.ID)
+	if err != nil {
+		t.Fatalf("Refresh after devnet genesis switch: %v", err)
+	}
+	if refreshed2.Zenon.Verified {
+		t.Fatal("Refresh did not withdraw Verified when genesis momentum hash changed on same chainIdentifier")
 	}
 }

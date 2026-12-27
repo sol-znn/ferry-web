@@ -632,6 +632,7 @@ func handleRefund(ctx context.Context, a *API, body []byte) (any, error) {
 type zenonReq struct {
 	ID       string   `json:"id"`
 	HtlcID   string   `json:"htlcId"`
+	FromPeer bool     `json:"fromPeer,omitempty"`
 	Settings Settings `json:"settings"`
 }
 
@@ -641,7 +642,16 @@ func handleZenon(ctx context.Context, a *API, body []byte) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	sw, info, verr := mgr.VerifyZenon(ctx, req.ID, req.HtlcID)
+	var (
+		sw   *Swap
+		info *znn.HtlcInfo
+		verr error
+	)
+	if req.FromPeer {
+		sw, info, verr = mgr.VerifyZenonFromPeer(ctx, req.ID, req.HtlcID)
+	} else {
+		sw, info, verr = mgr.VerifyZenon(ctx, req.ID, req.HtlcID)
+	}
 	if sw == nil {
 		// Nothing was verified: the swap could not be loaded, no Zenon node is
 		// set, or the node did not answer. That is a request or setup problem,
