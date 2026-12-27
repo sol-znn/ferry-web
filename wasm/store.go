@@ -186,18 +186,12 @@ func (s *Store) SaveIfAbsent(sw *Swap) (bool, error) {
 		}
 	}
 	next := *sw
-	// If an imported backup carries a verified Zenon HTLC id already claimed
-	// by another swap in this store, withdraw the duplicate verdict while still
-	// importing the swap and its recovery keys.
-	if next.Zenon.Verified && next.Zenon.HtlcID != "" {
-		if other := htlcIDInUse(s.listLocked(next.ID), next.Zenon.HtlcID); other != nil {
-			next.Zenon.Verified = false
-			next.Zenon.VerifyPending = false
-			next.Zenon.VerifyError = fmt.Sprintf("Zenon HTLC %s is already recorded on swap %s; "+
-				"a single HTLC can only be unlocked once and cannot back two swaps",
-				next.Zenon.HtlcID, other.ID)
-			next.log("withdrew duplicate verification for Zenon HTLC %s on import (already claimed by swap %s)",
-				next.Zenon.HtlcID, other.ID)
+	// If an imported backup carries a verified or pending Zenon HTLC id already
+	// claimed by a higher-priority swap in this store, withdraw the duplicate
+	// verdict while still importing the swap and its recovery keys.
+	if (next.Zenon.Verified || next.Zenon.VerifyPending) && normHtlcID(next.Zenon.HtlcID) != "" {
+		if winner := duplicateHtlcWinner(&next, s.listRawLocked(next.ID)); winner != nil {
+			withdrawDuplicateVerdict(&next, winner.ID)
 		}
 	}
 	next.Version = sw.Version + 1
@@ -262,10 +256,23 @@ func (s *Store) Delete(id string) error {
 func (s *Store) Load(id string) (*Swap, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.load(id)
+	sw, err := s.loadRaw(id)
+	if err != nil {
+		return nil, err
+	}
+	if (sw.Zenon.Verified || sw.Zenon.VerifyPending) && normHtlcID(sw.Zenon.HtlcID) != "" {
+		if winner := duplicateHtlcWinner(sw, s.listRawLocked(sw.ID)); winner != nil {
+			withdrawDuplicateVerdict(sw, winner.ID)
+		}
+	}
+	return sw, nil
 }
 
 func (s *Store) load(id string) (*Swap, error) {
+	return s.loadRaw(id)
+}
+
+func (s *Store) loadRaw(id string) (*Swap, error) {
 	k, err := s.key(id)
 	if err != nil {
 		return nil, err
@@ -293,7 +300,7 @@ func (s *Store) List() ([]*Swap, error) {
 	return s.listLocked(""), nil
 }
 
-func (s *Store) listLocked(excludeID string) []*Swap {
+func (s *Store) listRawLocked(excludeID string) []*Swap {
 	var swaps []*Swap
 	for _, k := range s.backing.Keys() {
 		if !strings.HasPrefix(k, StorageKeyPrefix()) {
@@ -303,7 +310,7 @@ func (s *Store) listLocked(excludeID string) []*Swap {
 		if excludeID != "" && id == excludeID {
 			continue
 		}
-		sw, err := s.load(id)
+		sw, err := s.loadRaw(id)
 		if err != nil {
 			continue // a corrupt record should not hide the healthy ones
 		}
@@ -311,6 +318,53 @@ func (s *Store) listLocked(excludeID string) []*Swap {
 	}
 	sort.Slice(swaps, func(i, j int) bool { return swaps[i].CreatedAt.After(swaps[j].CreatedAt) })
 	return swaps
+}
+
+func (s *Store) listLocked(excludeID string) []*Swap {
+	all := s.listRawLocked("")
+	// Withdraw losing duplicate Zenon verdicts deterministically so at most one
+	// swap per HTLC id keeps Verified/VerifyPending (preferring funded/settled
+	// swaps, then older swaps) -- even for duplicate records persisted before
+	// this upgrade. Decide winners against the unmodified slice first so the
+	// outcome never depends on iteration order.
+	type withdrawal struct {
+		sw       *Swap
+		winnerID string
+	}
+	var toWithdraw []withdrawal
+	for _, sw := range all {
+		if (sw.Zenon.Verified || sw.Zenon.VerifyPending) && normHtlcID(sw.Zenon.HtlcID) != "" {
+			if winner := duplicateHtlcWinner(sw, all); winner != nil {
+				toWithdraw = append(toWithdraw, withdrawal{sw: sw, winnerID: winner.ID})
+			}
+		}
+	}
+	for _, w := range toWithdraw {
+		withdrawDuplicateVerdict(w.sw, w.winnerID)
+	}
+	if excludeID == "" {
+		return all
+	}
+	out := make([]*Swap, 0, len(all))
+	for _, sw := range all {
+		if sw.ID != excludeID {
+			out = append(out, sw)
+		}
+	}
+	return out
+}
+
+func withdrawDuplicateVerdict(sw *Swap, winnerID string) {
+	sw.Zenon.Verified = false
+	sw.Zenon.VerifyPending = false
+	sw.Zenon.VerifyError = fmt.Sprintf("Zenon HTLC %s is already claimed by swap %s; "+
+		"a single HTLC can only be unlocked once and cannot back two swaps",
+		sw.Zenon.HtlcID, winnerID)
+	msg := fmt.Sprintf("withdrew duplicate verification for Zenon HTLC %s (already claimed by swap %s)",
+		sw.Zenon.HtlcID, winnerID)
+	if !loggedOnce(sw, msg) {
+		sw.log("%s", msg)
+	}
 }
 
 // Export returns every stored swap as one JSON document, for a backup the user
@@ -354,8 +408,20 @@ func (s *Store) Import(data []byte) (added, skipped, rejected int, err error) {
 	if len(doc.Swaps) == 0 {
 		return 0, 0, 0, errors.New("that file contains no swaps")
 	}
+	// Import higher-priority claimants first (funded/settled/older before
+	// unfunded/newer) so an Export -- which lists newest first -- never lets an
+	// unfunded newer duplicate strip the verdict off an older funded swap.
+	ordered := make([]*Swap, len(doc.Swaps))
+	copy(ordered, doc.Swaps)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		a, b := ordered[i], ordered[j]
+		if a == nil || b == nil {
+			return a != nil
+		}
+		return claimantBeats(a, b)
+	})
 	var problems []string
-	for _, sw := range doc.Swaps {
+	for _, sw := range ordered {
 		if sw == nil {
 			rejected++
 			problems = append(problems, "a null entry")

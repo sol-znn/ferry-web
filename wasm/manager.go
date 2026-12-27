@@ -361,7 +361,8 @@ func (m *Manager) Create(p CreateParams) (*Swap, error) {
 		if other := secretHashInUse(others, sw.SecretHash); other != nil {
 			return fmt.Errorf("another swap in this browser (%s) already uses secret hash %s; "+
 				"reusing a secret hash across swaps lets one single-use Zenon HTLC verify for "+
-				"multiple Bitcoin payments. Ask the counterparty for a fresh offer with a new secret",
+				"multiple Bitcoin payments. Ask the counterparty for a fresh offer with a new "+
+				"secret (or delete the other swap if it is an unfunded draft)",
 				other.ID, hex.EncodeToString(sw.SecretHash))
 		}
 		return nil
@@ -369,6 +370,15 @@ func (m *Manager) Create(p CreateParams) (*Swap, error) {
 		return nil, err
 	}
 	return sw, nil
+}
+
+// normHtlcID normalises a Zenon HTLC id (trimmed, lowercase, without any 0x
+// prefix) so claim comparisons match Verify's own id comparison.
+func normHtlcID(id string) string {
+	s := strings.TrimSpace(id)
+	s = strings.TrimPrefix(s, "0x")
+	s = strings.TrimPrefix(s, "0X")
+	return strings.ToLower(s)
 }
 
 // secretHashInUse returns the first swap in others that carries the same
@@ -386,21 +396,22 @@ func secretHashInUse(others []*Swap, hash []byte) *Swap {
 	return nil
 }
 
-// htlcIDClaimedBy reports whether swap other already owns Zenon HTLC id.
-// A failed verification on an unrelated swap (wrong hashlock) does NOT claim
-// the id, so a hostile peer on another swap cannot DoS the real owner.
+// htlcIDClaimedBy reports whether swap other owns Zenon HTLC id.
+// A failed verification on an unrelated swap does NOT claim the id, so a
+// hostile peer on another swap cannot block the legitimate owner.
 func htlcIDClaimedBy(other *Swap, htlcID string) bool {
-	if other == nil || htlcID == "" {
+	want := normHtlcID(htlcID)
+	if other == nil || want == "" {
 		return false
 	}
-	if !strings.EqualFold(strings.TrimSpace(other.Zenon.HtlcID), strings.TrimSpace(htlcID)) {
+	if normHtlcID(other.Zenon.HtlcID) != want {
 		return false
 	}
 	return other.Zenon.Verified ||
 		other.Zenon.VerifyPending ||
+		other.Zenon.PublishedByWallet ||
 		other.Zenon.UnlockHash != "" ||
-		other.Zenon.UnlockSeen ||
-		other.ZenonHtlcIsOurs()
+		(other.Zenon.UnlockSeen && other.Zenon.VerifyError == "")
 }
 
 // htlcIDInUse returns the first swap in others that already owns htlcID.
@@ -411,6 +422,55 @@ func htlcIDInUse(others []*Swap, htlcID string) *Swap {
 		}
 	}
 	return nil
+}
+
+// claimantPriority ranks swaps that claim the same Zenon HTLC id (for resolving
+// duplicate records persisted before this upgrade or present in a backup).
+// Settled and funded swaps always outrank unfunded ones.
+func claimantPriority(sw *Swap) int {
+	switch {
+	case sw.Zenon.UnlockHash != "" || sw.Zenon.UnlockSeen || sw.State == StateRedeemed || sw.State == StateRefunded:
+		return 4
+	case sw.Funding != nil || sw.FundingBroadcast != nil:
+		return 3
+	case sw.Zenon.PublishedByWallet:
+		return 2
+	case sw.Zenon.Verified:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// claimantBeats reports whether swap a takes precedence over swap b when both
+// claim the same Zenon HTLC id.
+func claimantBeats(a, b *Swap) bool {
+	if pa, pb := claimantPriority(a), claimantPriority(b); pa != pb {
+		return pa > pb
+	}
+	if !a.CreatedAt.Equal(b.CreatedAt) {
+		return a.CreatedAt.Before(b.CreatedAt)
+	}
+	return a.ID < b.ID
+}
+
+// duplicateHtlcWinner returns the highest-priority swap in peers that claims
+// the same HTLC id as sw and outranks sw, or nil if sw wins (or has no rival).
+func duplicateHtlcWinner(sw *Swap, peers []*Swap) *Swap {
+	id := normHtlcID(sw.Zenon.HtlcID)
+	if id == "" {
+		return nil
+	}
+	var best *Swap
+	for _, o := range peers {
+		if o == nil || o.ID == sw.ID || !htlcIDClaimedBy(o, id) {
+			continue
+		}
+		if claimantBeats(o, sw) && (best == nil || claimantBeats(o, best)) {
+			best = o
+		}
+	}
+	return best
 }
 
 // SetCounterpartyPKH supplies the other side's pubkey hash and builds the
@@ -1537,7 +1597,7 @@ func (m *Manager) VerifyZenon(ctx context.Context, id, htlcID string) (*Swap, *z
 		return nil, nil, errors.New("no Zenon node is set. Open Node settings and give this " +
 			"browser a Zenon JSON-RPC URL it can reach")
 	}
-	htlcID = strings.TrimSpace(htlcID)
+	htlcID = normHtlcID(htlcID)
 	if htlcID == "" {
 		return nil, nil, errors.New("a Zenon HTLC id is required")
 	}
@@ -1569,16 +1629,16 @@ func (m *Manager) VerifyZenon(ctx context.Context, id, htlcID string) (*Swap, *z
 				if secret, ferr := client.FindPreimage(ctx, sw.Zenon.PeerAddress, sw.SecretHash,
 					preimageSearchPages, preimageSearchPageSize); ferr == nil {
 					sw.Secret = secret
-					sw.Zenon.HtlcID = htlcID
 					sw.Zenon.UnlockSeen = true
 					sw.log("Zenon HTLC %s is gone from the contract because it was unlocked; the "+
 						"preimage was read out of that transaction and checked against this "+
 						"swap's hash: %s", htlcID, hex.EncodeToString(secret))
+					// Always preserve the cryptographically verified preimage,
+					// only recording HtlcID when no other swap already owns it.
 					if serr := m.Store.SaveChecked(sw, func(others []*Swap) error {
-						if other := htlcIDInUse(others, htlcID); other != nil {
-							return fmt.Errorf("Zenon HTLC %s is already recorded on swap %s; a "+
-								"single HTLC can only be unlocked once and cannot back two swaps",
-								htlcID, other.ID)
+						if htlcIDInUse(others, htlcID) == nil {
+							sw.Zenon.HtlcID = htlcID
+							sw.Zenon.VerifyError = ""
 						}
 						return nil
 					}); serr != nil {
@@ -1597,6 +1657,26 @@ func (m *Manager) VerifyZenon(ctx context.Context, id, htlcID string) (*Swap, *z
 
 	verr := client.Verify(info, want)
 
+	// Never let a failing HTLC id overwrite an HTLC this swap already owns
+	// (verified, pending, wallet-published, or unlocked) or attach a bogus id
+	// onto an already-settled swap: otherwise a peer could send a bogus id to
+	// release this swap's claim or hijack an unrelated id via UnlockHash/UnlockSeen.
+	if verr != nil && ((htlcIDClaimedBy(sw, sw.Zenon.HtlcID) && normHtlcID(sw.Zenon.HtlcID) != htlcID) ||
+		((sw.Zenon.PublishedByWallet || sw.Zenon.UnlockHash != "" || sw.Zenon.UnlockSeen) && normHtlcID(sw.Zenon.HtlcID) != htlcID)) {
+		return nil, info, fmt.Errorf("refused HTLC %s (keeping existing Zenon state): %w",
+			htlcID, verr)
+	}
+	// Never overwrite a wallet-published or already-unlocked HTLC with a
+	// different id at all.
+	if (sw.Zenon.PublishedByWallet || sw.Zenon.UnlockHash != "" || sw.Zenon.UnlockSeen) &&
+		normHtlcID(sw.Zenon.HtlcID) != "" && normHtlcID(sw.Zenon.HtlcID) != htlcID {
+		return nil, info, fmt.Errorf("this swap already has Zenon HTLC %s and will not replace it with %s",
+			sw.Zenon.HtlcID, htlcID)
+	}
+
+	hashLockMatches := len(sw.SecretHash) == 0 ||
+		strings.EqualFold(info.HashLockHex(), hex.EncodeToString(sw.SecretHash))
+
 	// Whether this answer is news, decided BEFORE the record is updated with it.
 	// A leg awaiting a verdict is re-read on a timer and one arriving over a
 	// session is verified on every delivery, so without this a swap accumulates a
@@ -1606,16 +1686,27 @@ func (m *Manager) VerifyZenon(ctx context.Context, id, htlcID string) (*Swap, *z
 	// refusal that keeps its pending flag (below) is re-read every minute, and
 	// reading "FAILED verification" as news each time would write the same line
 	// into the log until the node came back.
-	repeat := sw.Zenon.HtlcID == htlcID &&
+	repeat := normHtlcID(sw.Zenon.HtlcID) == htlcID &&
 		sw.Zenon.Verified == (verr == nil) &&
 		(verr == nil || sw.Zenon.VerifyError == verr.Error())
+	if !hashLockMatches && verr != nil {
+		failMsg := fmt.Sprintf("Zenon HTLC %s FAILED verification: %v", htlcID, verr)
+		repeat = !sw.Zenon.Verified && sw.Zenon.VerifyError == verr.Error() && loggedOnce(sw, failMsg)
+	}
 
 	// What the entry says is recorded for display either way -- the card needs it
 	// to explain a rejection -- but the agreed terms are never overwritten by the
 	// observed ones. TokenStandard in particular is a term of the trade, and
 	// adopting whatever the counterparty locked is exactly what would make a
 	// re-verification of a rejected HTLC pass.
-	sw.Zenon.HtlcID = htlcID
+	//
+	// Do not record HtlcID when the entry's hashlock does not even match this
+	// swap: an unrelated HTLC sent by a hostile peer must not occupy HtlcID
+	// (which would hide the user's own create button or later claim the id if
+	// UnlockSeen is set).
+	if hashLockMatches {
+		sw.Zenon.HtlcID = htlcID
+	}
 	sw.Zenon.ObservedToken = info.TokenStandard
 	sw.Zenon.ObservedHashLocked = info.HashLocked
 	sw.Zenon.ExpirationTime = info.ExpirationTime

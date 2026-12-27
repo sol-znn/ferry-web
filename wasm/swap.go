@@ -221,6 +221,11 @@ type ZenonLeg struct {
 	// useAutoRefresh asking.
 	VerifyPending bool `json:"verifyPending,omitempty"`
 
+	// PublishedByWallet is set when this browser's wallet published HtlcID via
+	// htlc.Create, distinguishing our own published create from a failed
+	// verification of an arbitrary peer-supplied id.
+	PublishedByWallet bool `json:"publishedByWallet,omitempty"`
+
 	// UnlockHash is the transaction this browser published to unlock the
 	// counterparty's HTLC and take its ZNN.
 	//

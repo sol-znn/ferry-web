@@ -623,15 +623,13 @@ func handleWalletSent(ctx context.Context, a *API, body []byte) (any, error) {
 		//
 		// Recording it asserts nothing about it. Verified stays false until the
 		// chain agrees, and the pending reason goes where the card's badge reads it.
-		sw.Zenon.HtlcID = hash
+		// Always record the wallet-published tx hash so a reload never forgets
+		// that ZNN was locked (which would reopen the create button and risk a
+		// second ZNN lock). VerifyZenon below handles any duplicate-claim check.
+		sw.Zenon.HtlcID = normHtlcID(hash)
+		sw.Zenon.PublishedByWallet = true
 		sw.log("the wallet published an htlc.create as transaction %s", hash)
-		if err := a.Store.SaveChecked(sw, func(others []*Swap) error {
-			if other := htlcIDInUse(others, hash); other != nil {
-				return fmt.Errorf("Zenon HTLC %s is already recorded on swap %s; a single HTLC "+
-					"can only be unlocked once and cannot back two swaps", hash, other.ID)
-			}
-			return nil
-		}); err != nil {
+		if err := a.Store.Save(sw); err != nil {
 			return nil, err
 		}
 		// Verified through the ordinary path, against this browser's node and this
