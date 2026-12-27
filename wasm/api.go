@@ -116,6 +116,12 @@ type swapView struct {
 	// secret. Derived in Go so the card's missing button and Redeem's refusal
 	// are one rule rather than two.
 	RedeemHeldForShortFunding bool `json:"redeemHeldForShortFunding,omitempty"`
+	// RedeemBlocker and RedeemBlockerReason say why a secret-revealing redeem
+	// is withheld (short funding, unconfirmed/shallow funding, near/past
+	// locktime, spent, or unfunded), derived from Swap.RedeemBlockerAt so the
+	// card, progress text, Auto Mode, and Manager.Redeem share one rule.
+	RedeemBlocker       string `json:"redeemBlocker,omitempty"`
+	RedeemBlockerReason string `json:"redeemBlockerReason,omitempty"`
 	// FundingCommitted says nothing about the counterparty's Bitcoin funding
 	// stands in the way of this side creating its Zenon HTLC; where something
 	// does, FundingCommitBlocker names it. Derived in Go so the card's gate and
@@ -197,6 +203,10 @@ func view(sw *Swap) *swapView {
 		Zenon:                     sw.Zenon,
 		Events:                    sw.Events,
 		FundingBound:              sw.FundingBound(),
+	}
+	if reason, detail := sw.RedeemBlockerAt(time.Now()); reason != "" {
+		v.RedeemBlockerReason = reason
+		v.RedeemBlocker = detail
 	}
 	if len(sw.Contract) > 0 {
 		v.ContractHex = hex.EncodeToString(sw.Contract)
@@ -877,21 +887,9 @@ func handleRecovery(_ context.Context, a *API, body []byte) (any, error) {
 		return nil, err
 	}
 
-	rec := map[string]any{
-		"swapId":        sw.ID,
-		"network":       sw.Network,
-		"createdAt":     sw.CreatedAt,
-		"leg":           sw.Leg,
-		"role":          sw.Role,
-		"contractHex":   hex.EncodeToString(sw.Contract),
-		"contractAddr":  sw.ContractAddr,
-		"lockTime":      sw.LockTime,
-		"lockTimeUTC":   time.Unix(sw.LockTime, 0).UTC().Format(time.RFC3339),
-		"privateKeyWIF": wif,
-		"pubkeyHex":     sw.Key.PubHex(),
-		"destAddr":      sw.DestAddr,
-		"funding":       sw.Funding,
-		"README": []string{
+	var readme []string
+	if sw.Leg == LegSend {
+		readme = []string{
 			"This file can move the funds in the contract. Store it like a private key.",
 			"",
 			"IF THE SWAP STALLED AND YOU WANT YOUR MONEY BACK:",
@@ -901,14 +899,71 @@ func handleRecovery(_ context.Context, a *API, body []byte) (any, error) {
 			"",
 			"IF THAT TRANSACTION IS STUCK, OR YOU WANT A DIFFERENT DESTINATION:",
 			"  Open the Recover page and load this file. It rebuilds and re-signs the",
-			"  spend in your browser, at a fee rate you choose, and prints raw hex.",
+			"  refund in your browser, at a fee rate you choose, and prints raw hex.",
 			"  That page needs no network and no stored swap: save a copy of the site",
 			"  and it works offline, from any browser, on any machine.",
+		}
+	} else if sw.RedeemRevealsSecret() {
+		readme = []string{
+			"This file holds your REDEEM key and your secret for this Bitcoin contract.",
+			"Store it like a private key. Only the counterparty who funded this contract",
+			"can refund it -- this file has NO refund transaction.",
 			"",
-			"IF YOU HOLD THE SECRET AND NEED TO CLAIM INSTEAD:",
-			"  The same page takes the preimage and builds the redeem rather than the",
-			"  refund. It parses the contract to work out which branch your key can take.",
-		},
+			"WARNING -- REDEEMING PUBLISHES YOUR SECRET:",
+			"  Broadcasting a redeem transaction puts your secret on Bitcoin, which lets",
+			"  the counterparty unlock your Zenon HTLC. NEVER redeem against an",
+			"  unconfirmed or short Bitcoin payment, and NEVER broadcast a redeem at or",
+			"  after lockTimeUTC while your Zenon HTLC can still be unlocked: once",
+			"  lockTimeUTC passes, the counterparty can replace your redeem with their",
+			"  refund and still unlock your ZNN.",
+			"",
+			"IF THE SWAP STALLED OR lockTimeUTC HAS PASSED (AND YOU HAVE NOT REDEEMED):",
+			"  Do NOT use Recover to build a redeem. Wait for your Zenon HTLC to expire",
+			"  and reclaim your ZNN on Zenon instead.",
+			"",
+			"IF YOU ALREADY BROADCAST A REDEEM AND IT IS STUCK AT A LOW FEE:",
+			"  Your secret is already public in the Bitcoin mempool, so do NOT wait --",
+			"  open the Recover page and rebuild at a higher fee rate immediately so it",
+			"  confirms before the counterparty can refund.",
+			"",
+			"TO CLAIM THE BITCOIN BEFORE lockTimeUTC (AGAINST CONFIRMED FULL FUNDING):",
+			"  Open the Recover page and load this file to rebuild and sign a redeem at",
+			"  a fee rate you choose, then broadcast it with enough time left to confirm",
+			"  well before lockTimeUTC.",
+		}
+	} else {
+		readme = []string{
+			"This file holds your REDEEM key for this Bitcoin contract. Store it like a",
+			"private key. Only the counterparty who funded this contract can refund it",
+			"-- this file has NO refund transaction.",
+			"",
+			"TO CLAIM THE BITCOIN ONCE THE PREIMAGE IS KNOWN:",
+			"  Once the counterparty unlocks your Zenon HTLC (revealing the preimage),",
+			"  open the Recover page, load this file, paste the preimage, and rebuild",
+			"  and sign a redeem transaction at a fee rate you choose. Broadcast it",
+			"  before lockTimeUTC so the counterparty cannot refund first.",
+			"",
+			"IF THE COUNTERPARTY NEVER UNLOCKS YOUR ZENON HTLC:",
+			"  Wait for your Zenon HTLC to expire and reclaim your ZNN on Zenon.",
+		}
+	}
+
+	rec := map[string]any{
+		"swapId":        sw.ID,
+		"network":       sw.Network,
+		"createdAt":     sw.CreatedAt,
+		"leg":           sw.Leg,
+		"role":          sw.Role,
+		"amountSats":    sw.AmountSats,
+		"contractHex":   hex.EncodeToString(sw.Contract),
+		"contractAddr":  sw.ContractAddr,
+		"lockTime":      sw.LockTime,
+		"lockTimeUTC":   time.Unix(sw.LockTime, 0).UTC().Format(time.RFC3339),
+		"privateKeyWIF": wif,
+		"pubkeyHex":     sw.Key.PubHex(),
+		"destAddr":      sw.DestAddr,
+		"funding":       sw.Funding,
+		"README":        readme,
 	}
 	if len(sw.Secret) > 0 {
 		rec["secretHex"] = hex.EncodeToString(sw.Secret)
@@ -916,6 +971,13 @@ func handleRecovery(_ context.Context, a *API, body []byte) (any, error) {
 	if sw.RefundTx != nil {
 		rec["presignedRefundHex"] = sw.RefundTx.RawHex
 		rec["presignedRefundTxid"] = sw.RefundTx.TxID
+	}
+	if sw.RedeemTx != nil {
+		if sw.State == StateRedeemed {
+			rec["redeemTxid"] = sw.RedeemTx.TxID
+		} else {
+			rec["redeemAttemptTxid"] = sw.RedeemTx.TxID
+		}
 	}
 	if sw.Zenon.HtlcID != "" {
 		rec["zenonHtlcId"] = sw.Zenon.HtlcID

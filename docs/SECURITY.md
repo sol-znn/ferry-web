@@ -26,7 +26,11 @@ that stand between you and them are the subject of
 token was not verified at all, and the amount check collapsed to nothing for a
 token the node did not know — which together let a counterparty pay a swap in a
 worthless token of their own issue and be told it verified. Both are fixed and
-both are now pinned by tests. Read that document before trusting the verification
+both are now pinned by tests. Likewise, a secret-revealing Bitcoin redeem (the
+initiator receiving BTC) is now withheld in both the UI and the Go engine until
+the live chain confirms the funding is unspent, covers the agreed amount, has at
+least one confirmation, and leaves at least one hour before the Bitcoin timelock
+(with a live fee estimate). Read that document before trusting the verification
 screen with an amount you care about.
 
 **A malicious build could steal your coins**, which is true of every program you

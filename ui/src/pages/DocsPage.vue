@@ -444,10 +444,15 @@ const linkClass = 'text-primary underline-offset-4 hover:underline'
                   locktime it just audited.
                 </li>
                 <li>
-                  If you hold the secret, redeem the BTC with it once the contract is funded. If you
-                  do not, they unlock your Zenon HTLC first: copy the revealed preimage into the
-                  card — unlocking deletes the entry, so Ferry cannot read it back — and then
-                  redeem.
+                  If you hold the secret, redeem the BTC with it only once the funding covers the
+                  agreed amount, is <strong>confirmed</strong> on Bitcoin, and leaves enough time
+                  before the Bitcoin timelock &mdash; redeeming against an unconfirmed or short
+                  funding, or once the timelock is near or past, publishes your secret while the
+                  sender can still replace or refund the Bitcoin and unlock your Zenon HTLC. Ferry
+                  withholds the Redeem button (and Auto Mode waits) until those checks pass. If you
+                  do not hold the secret, they unlock your Zenon HTLC first: Ferry searches the
+                  chain for the revealed preimage automatically (or you can paste it in) and then
+                  you redeem.
                 </li>
               </ol>
             </CardContent>

@@ -20,10 +20,18 @@ export function stage(sw: Swap): number {
   if (sw.state === 'redeemed') return sw.settled ? 4 : 3
   if (sw.state === 'refunded' || (sw.state === 'expired' && sw.archived)) return 4
   if (!sw.funding) return 1
-  // Held for a short funding: the contract has money in it, but not the
-  // agreed amount, and the redeem is withheld until a single output covers it.
-  // That is still the funding step, whatever the card's other facts say.
-  if (sw.redeemHeldForShortFunding) return 1
+  if (sw.redeemBlockerReason === 'expired' || sw.redeemBlockerReason === 'near_expiry') return 3
+  // Held for short or unconfirmed funding: the contract has money in it, but
+  // not settled in full, and the secret-revealing redeem is withheld until it
+  // is. That is still the funding step, whatever the card's other facts say.
+  if (
+    sw.redeemBlockerReason === 'short' ||
+    sw.redeemBlockerReason === 'unconfirmed' ||
+    sw.redeemBlockerReason === 'confirmations' ||
+    sw.redeemHeldForShortFunding
+  ) {
+    return 1
+  }
   if (sw.refundable) return 3
   if (sw.leg === 'receive') return sw.secretHex ? 3 : 2
   if (!sw.zenon?.htlcId || !sw.zenon.verified) return 2
@@ -55,10 +63,25 @@ export function nextStep(sw: Swap): string {
   if (!sw.funding) {
     return sw.leg === 'send' ? 'Fund the contract' : 'Waiting for them to fund it'
   }
+  if (sw.redeemBlockerReason === 'expired') {
+    return sw.zenon?.htlcId
+      ? 'Bitcoin timelock passed — do not redeem; reclaim your ZNN at expiry'
+      : 'Bitcoin timelock passed — do not redeem'
+  }
+  if (sw.redeemBlockerReason === 'near_expiry') {
+    return sw.zenon?.htlcId
+      ? 'Too close to Bitcoin timelock — do not redeem; reclaim your ZNN at expiry'
+      : 'Too close to Bitcoin timelock — do not redeem'
+  }
   // The button this would name is withheld, so naming it would send the user
   // looking for something that is not there. What they are waiting for is a
   // single output that covers the agreed amount; several short ones do not add.
-  if (sw.redeemHeldForShortFunding) return 'Funded short — waiting for a payment of the full amount'
+  if (sw.redeemBlockerReason === 'short' || sw.redeemHeldForShortFunding) {
+    return 'Funded short — waiting for a payment of the full amount'
+  }
+  if (sw.redeemBlockerReason === 'unconfirmed' || sw.redeemBlockerReason === 'confirmations') {
+    return 'Waiting for a Bitcoin confirmation before redeeming'
+  }
   if (sw.refundable) return 'Timelock passed — refund available'
   if (sw.leg === 'receive') {
     return sw.secretHex ? 'Redeem the Bitcoin' : 'Waiting on the preimage'
@@ -88,8 +111,17 @@ export function waitingOnThem(sw: Swap): boolean {
   if (!sw.contractAddr) return sw.leg === 'send'
   if (sw.state === 'redeemed' || sw.state === 'refunded') return false
   if (!sw.funding) return sw.leg === 'receive'
-  // Kept in step with nextStep: a held short funding is theirs to put right.
-  if (sw.redeemHeldForShortFunding) return true
+  if (sw.redeemBlockerReason === 'expired' || sw.redeemBlockerReason === 'near_expiry') return false
+  // Kept in step with nextStep: a held short or unconfirmed funding is theirs
+  // (or the Bitcoin network's) to settle before this side reveals its secret.
+  if (
+    sw.redeemBlockerReason === 'short' ||
+    sw.redeemBlockerReason === 'unconfirmed' ||
+    sw.redeemBlockerReason === 'confirmations' ||
+    sw.redeemHeldForShortFunding
+  ) {
+    return true
+  }
   if (sw.refundable) return false
   // An HTLC that exists and failed verification is this user's problem to act
   // on, not something to wait out — so only a missing one counts as waiting.

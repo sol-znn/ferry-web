@@ -46,6 +46,10 @@ const allowUnbound = ref(false)
 const unboundRefusal = computed(() =>
   /does not record what the funding output pays/.test(error.value),
 )
+const allowRiskyRedeem = ref(false)
+const riskyRedeemRefusal = computed(() =>
+  /tick the confirmation box and rebuild/i.test(error.value),
+)
 
 const busy = ref(false)
 const error = ref('')
@@ -125,6 +129,7 @@ async function onFile(ev: Event) {
 // Consent is about one file. A different file, loaded or pasted, starts over.
 watch(fileText, () => {
   allowUnbound.value = false
+  allowRiskyRedeem.value = false
 })
 
 async function rebuild() {
@@ -138,6 +143,7 @@ async function rebuild() {
       feeRate: Number(feeRate.value || 0),
       secretHex: secretHex.value.trim(),
       allowUnboundFunding: allowUnbound.value,
+      allowRiskyRedeem: allowRiskyRedeem.value,
     })
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
@@ -168,13 +174,29 @@ async function rebuild() {
 
     <!-- The most likely visitor to this page does not need this page. Say so
          first, in the loudest thing on it, rather than after two paragraphs. -->
-    <div class="rounded-lg border border-primary/40 bg-primary/5 p-4">
+    <div
+      v-if="parsed?.leg === 'receive'"
+      class="rounded-lg border border-warning/40 bg-warning/5 p-4"
+    >
+      <h3 class="text-sm font-semibold">
+        This recovery file holds the REDEEM branch, not a refund
+      </h3>
+      <p class="mt-1 text-sm text-muted-foreground">
+        Only the counterparty who funded this Bitcoin contract can refund it after its locktime. If
+        you are the initiator and have not redeemed yet,
+        <strong>do not broadcast a redeem</strong> against unconfirmed/short funding or near/after
+        the locktime while your Zenon HTLC can still be unlocked &mdash; wait for your Zenon HTLC to
+        expire and reclaim your ZNN instead. If you <em>already</em> broadcast a redeem and it is
+        stuck at a low fee, your secret is already public: rebuild at a higher fee rate right away.
+      </p>
+    </div>
+    <div v-else class="rounded-lg border border-primary/40 bg-primary/5 p-4">
       <h3 class="text-sm font-semibold">If the swap just stalled, you probably do not need this</h3>
       <p class="mt-1 text-sm text-muted-foreground">
-        Wait for the locktime to pass, then broadcast the pre-signed refund already in your file —
-        it is valid as it stands. Rebuild here only when fees have risen since it was signed, the
-        money should go somewhere else, or the preimage turned up and you want to claim rather than
-        reclaim.
+        For a send-leg recovery file, wait for the locktime to pass, then broadcast the pre-signed
+        refund already in your file &mdash; it is valid as it stands. Rebuild here only when fees
+        have risen since it was signed, the money should go somewhere else, or you hold the redeem
+        key and want to claim before the locktime.
       </p>
       <RouterLink
         :to="{name: 'docs', hash: '#recovery'}"
@@ -245,7 +267,8 @@ async function rebuild() {
           </InfoTip>
         </CardTitle>
         <p class="text-sm text-muted-foreground">
-          Every field is optional — leave them blank and the file's own values are used.
+          Leave destination or preimage blank to use the file's values; fee-bump and risky-redeem
+          rebuilds require an explicit fee rate.
         </p>
       </CardHeader>
       <CardContent class="grid gap-4">
@@ -274,7 +297,7 @@ async function rebuild() {
               id="r-fee"
               v-model="feeRate"
               inputmode="decimal"
-              placeholder="blank = 2"
+              placeholder="blank = 2 (required for fee-bump / overrides)"
               class="font-mono tabular-nums"
             />
           </div>
@@ -305,8 +328,9 @@ async function rebuild() {
           <Label for="r-secret" class="flex items-center gap-1.5">
             Preimage
             <InfoTip label="Only to claim rather than reclaim">
-              Fill this in only if you have the secret and want to take the contract's redeem
-              branch. Left blank, a refund is built instead.
+              Fill this in only if you hold the redeem branch and need to supply the secret. On a
+              send-leg file, leaving it blank builds the refund; on a receive-leg file that already
+              contains your secret, leaving it blank still builds a redeem.
             </InfoTip>
           </Label>
           <Input
@@ -315,10 +339,30 @@ async function rebuild() {
             spellcheck="false"
             autocapitalize="none"
             autocomplete="off"
-            placeholder="64 hex chars, blank = build the refund"
+            :placeholder="
+              parsed?.leg === 'receive'
+                ? 'preimage hex (blank uses the secret already in the file)'
+                : '64 hex chars, blank = build the refund'
+            "
             class="font-mono"
           />
         </div>
+
+        <label
+          v-if="riskyRedeemRefusal || allowRiskyRedeem"
+          class="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/5 p-3 text-sm"
+        >
+          <input v-model="allowRiskyRedeem" type="checkbox" class="mt-0.5" />
+          <span>
+            Build the redeem anyway (enter an explicit fee rate above). I understand that
+            broadcasting a redeem publishes the secret, and one of these is true: (1) I already
+            broadcast a redeem or the secret is already public (e.g. fee-bumping a stuck redeem or
+            claiming as the participant), (2) my Zenon HTLC has already been reclaimed or was never
+            created, or (3) this file was saved before funding confirmed and I checked an explorer
+            that the output is now confirmed, unspent, and covers the full agreed amount with more
+            than an hour left before the locktime.
+          </span>
+        </label>
 
         <label
           v-if="unboundRefusal || allowUnbound"
@@ -346,7 +390,9 @@ async function rebuild() {
         <Badge :variant="result.action === 'redeem' ? 'success' : 'warning'">
           {{ result.action }}
         </Badge>
-        <Badge v-if="result.warning" variant="warning">built on an assumption</Badge>
+        <Badge v-if="result.warning" variant="warning">
+          {{ result.action === 'redeem' ? 'redeem warning' : 'built on an assumption' }}
+        </Badge>
         <Badge v-if="result.notYet" variant="destructive">
           not valid for another {{ result.notYet }}
         </Badge>

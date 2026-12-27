@@ -725,19 +725,23 @@ func requireCounterLegFunding(ctx context.Context, backend chain.Backend, sw *Sw
 			"until that payment is confirmed and covers the agreed amount; Refresh keeps "+
 			"checking, and Auto Mode creates the HTLC when it is", blocker)
 	}
-	return checkFundingOnChain(ctx, backend, sw, commitConfirmations)
+	return checkFundingOnChainFor(ctx, backend, sw, commitConfirmations, "locking ZNN")
 }
 
 // checkFundingOnChain is the fresh half of requireCounterLegFunding, with the
 // depth as a parameter so the rule can be tested at every threshold.
 func checkFundingOnChain(ctx context.Context, backend chain.Backend, sw *Swap, minDepth int64) error {
+	return checkFundingOnChainFor(ctx, backend, sw, minDepth, "locking ZNN")
+}
+
+func checkFundingOnChainFor(ctx context.Context, backend chain.Backend, sw *Swap, minDepth int64, action string) error {
 	if backend == nil {
 		return errors.New("no Bitcoin backend to re-read the funding from; check Node settings")
 	}
 	utxos, err := backend.AddressUTXOs(ctx, sw.ContractAddr)
 	if err != nil {
-		return fmt.Errorf("could not re-read the contract address before locking ZNN, so the "+
-			"funding could not be confirmed as still there: %w", err)
+		return fmt.Errorf("could not re-read the contract address before %s, so the "+
+			"funding could not be confirmed as still there: %w", action, err)
 	}
 	var found *chain.UTXO
 	for i := range utxos {

@@ -326,9 +326,10 @@ const fundingDepth = computed(() => {
   }
 })
 // A redeem publishes the secret. Where that secret is this side's own and the
-// contract holds less than was agreed, the engine refuses to build one, so the
-// button is not offered either -- the rule is Go's, and this only reads it.
-// Auto Mode goes through this same gate.
+// funding is short, unconfirmed, or near/past the Bitcoin timelock, the engine
+// refuses to build one, so the button is not offered either -- the rule is
+// Go's (Swap.RedeemBlockerAt), and this only reads it. Auto Mode goes through
+// this same gate.
 const canRedeem = computed(
   () =>
     props.swap.leg === 'receive' &&
@@ -336,6 +337,8 @@ const canRedeem = computed(
     Boolean(props.swap.fundingBound) &&
     Boolean(props.swap.secretHex) &&
     props.swap.state !== 'redeemed' &&
+    props.swap.state !== 'refunded' &&
+    !props.swap.redeemBlocker &&
     !props.swap.redeemHeldForShortFunding,
 )
 // Only one shape needs the preimage typed in: the participant who created the
@@ -773,18 +776,15 @@ const autoMayFund = computed(
  * user chose at creation. A swap sitting redeemable-but-not-redeemed is money
  * waiting on somebody to notice a button.
  *
- * It waits for a confirmation, though. A redeem PUBLISHES the preimage, and
- * against a funding still in a mempool that is a trade the other side can undo
- * for free: they replace the payment, keep their Bitcoin, and hold the secret
- * that opens the Zenon leg. One block makes that expensive rather than free. The
- * button beside it stays live and unconditional -- somebody watching a specific
- * swap may have a reason to accept that risk.
- *
- * The amount is not left to judgement the same way. A confirmed payment that is
- * SHORT of what was agreed is not a redeem waiting to happen: revealing the
- * initiator's secret against it hands the counterparty the full Zenon leg for a
- * payment they chose the size of. That gate is canRedeem's, so it holds here
- * and on the button alike, and the engine refuses even if neither did.
+ * It waits for a confirmation, though, and for the engine's redeem gate. A
+ * secret-revealing redeem (the initiator's) PUBLISHES the preimage, and against
+ * an unconfirmed, short, or near/past-locktime funding that is a trade the
+ * counterparty can undo for free: they replace or refund the Bitcoin and still
+ * unlock the Zenon HTLC. That gate lives in Go (Swap.RedeemBlockerAt +
+ * Manager.Redeem) and drives both canRedeem (the manual button and Auto Mode)
+ * and the engine refusal. For a participant whose secret is already public on
+ * Zenon, the manual button stays live while Auto Mode still waits for a
+ * confirmation.
  *
  * Refunding is deliberately absent -- see the note in useAutoMode.
  */
@@ -1642,7 +1642,10 @@ async function downloadRecovery() {
            error is not shown -- a swap that looks funded and redeemable with no
            way to redeem it needs a sentence. -->
       <Note
-        v-if="swap.redeemHeldForShortFunding"
+        v-if="
+          swap.redeemBlockerReason === 'short' ||
+          (!swap.redeemBlockerReason && swap.redeemHeldForShortFunding)
+        "
         variant="warn"
         summary="Redeem withheld: the contract is short of the agreed amount"
       >
@@ -1659,6 +1662,36 @@ async function downloadRecovery() {
           take the partial payment anyway, do it only once your Zenon HTLC has expired and been
           reclaimed, or was never created: the Recover page builds that redeem from this swap's
           recovery file, and broadcasting it publishes the secret.
+        </p>
+      </Note>
+      <Note
+        v-else-if="
+          swap.leg === 'receive' &&
+          swap.funding &&
+          swap.secretHex &&
+          swap.state !== 'redeemed' &&
+          swap.state !== 'refunded' &&
+          swap.redeemBlocker
+        "
+        variant="warn"
+        :summary="
+          swap.redeemBlockerReason === 'expired'
+            ? 'Redeem withheld: Bitcoin timelock has passed'
+            : swap.redeemBlockerReason === 'near_expiry'
+              ? 'Redeem withheld: too close to Bitcoin timelock'
+              : 'Waiting for a Bitcoin confirmation before redeeming'
+        "
+      >
+        <p>{{ swap.redeemBlocker.charAt(0).toUpperCase() + swap.redeemBlocker.slice(1) }}.</p>
+        <p
+          v-if="
+            swap.redeemBlockerReason === 'unconfirmed' ||
+            swap.redeemBlockerReason === 'confirmations'
+          "
+          class="mt-2"
+        >
+          Refresh keeps checking. The Redeem button appears &mdash; and Auto Mode redeems &mdash;
+          once the funding is mined and confirmed on Bitcoin.
         </p>
       </Note>
 
@@ -1853,7 +1886,10 @@ async function downloadRecovery() {
           <DataRow v-if="swap.refundTx" label="pre-signed refund">
             <Address :address="swap.refundTx.txid" wrap />
           </DataRow>
-          <DataRow v-if="swap.redeemTx" label="redeem tx">
+          <DataRow
+            v-if="swap.redeemTx"
+            :label="swap.state === 'redeemed' ? 'redeem tx' : 'last redeem attempt'"
+          >
             <Address :address="swap.redeemTx.txid" wrap />
           </DataRow>
         </DataList>

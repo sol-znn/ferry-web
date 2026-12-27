@@ -26,6 +26,15 @@ type Manager struct {
 	Chain   chain.Backend
 	Znn     *znn.Client
 	Network string
+	// now overrides time.Now in tests; nil means time.Now.
+	now func() time.Time
+}
+
+func (m *Manager) nowTime() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
 }
 
 // CreateParams are the inputs for starting a new swap.
@@ -725,10 +734,14 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*Swap, error) {
 			sw.log("timelock reached; the refund transaction can now be broadcast (Bitcoin " +
 				"compares it against the block median time past, which trails real time by " +
 				"about an hour, so the network may refuse it for a little longer)")
+		} else if sw.RedeemRevealsSecret() {
+			sw.log("timelock reached; this contract can now be refunded by the counterparty. " +
+				"Do not redeem -- redeeming would publish your secret into a refund race and let " +
+				"them take both legs. Wait for your Zenon HTLC to expire and reclaim your ZNN instead")
 		} else {
 			sw.log("timelock reached; this contract can now be refunded by the counterparty. " +
-				"Redeeming is still possible but is now a race -- do it immediately or treat " +
-				"the Bitcoin leg as lost and reclaim your Zenon leg instead")
+				"Redeeming is still possible but is now a race -- do it immediately if you already " +
+				"have the preimage, or reclaim your Zenon leg if they never unlocked it")
 		}
 	}
 
@@ -1152,36 +1165,38 @@ func (m *Manager) Redeem(ctx context.Context, id, destAddr string) (*Swap, error
 	// A redeem publishes the secret. When the secret is this side's own -- the
 	// initiator's, generated here and so far nowhere else -- publishing it is
 	// what lets the counterparty open the Zenon HTLC this user locked for them.
-	// Against a contract holding less than was agreed, that is the whole Zenon
-	// leg exchanged for a partial payment of BTC whose size the counterparty
-	// chose. So it is refused here, whoever asked: the card withholds the button
-	// on the same rule, and Auto Mode goes no further. Refresh keeps looking for
-	// a single output that covers the amount and switches to one when it
-	// appears; several short outputs are never added together.
+	// Hold the redeem whenever the funding is short, unconfirmed / too shallow,
+	// or the Bitcoin timelock is past or within RedeemSafetyMargin: the card
+	// withholds the button on the same rule, and Auto Mode goes no further.
 	//
 	// The participant's redeem is the opposite case and is not held: their
 	// secret came off the counterparty's Zenon unlock and is public already, so
 	// taking whatever the contract holds costs nothing further.
-	if sw.RedeemHeldForShortFunding() {
-		return nil, fmt.Errorf("the contract holds %d sat but %d sat was agreed, and redeeming "+
-			"it would publish your secret -- which is what lets the counterparty unlock the "+
-			"Zenon leg you lock for them, in full, against a payment they chose to leave "+
-			"short. What clears this is a single payment of the full amount (Refresh keeps "+
-			"looking for one; smaller payments are not added together). Do not create your "+
-			"Zenon HTLC against this funding. If you decide to take the partial payment "+
-			"anyway, do it only once your Zenon HTLC has expired and been reclaimed, or was "+
-			"never created: the Recover page builds that redeem from this swap's recovery "+
-			"file, and broadcasting it publishes the secret",
-			sw.Funding.Value, sw.AmountSats)
+	if reason, blocker := sw.RedeemBlockerAt(m.nowTime()); reason != "" {
+		if reason == "short" {
+			return nil, fmt.Errorf("the contract holds %d sat but %d sat was agreed, and redeeming "+
+				"it would publish your secret -- which is what lets the counterparty unlock the "+
+				"Zenon leg you lock for them, in full, against a payment they chose to leave "+
+				"short. What clears this is a single payment of the full amount (Refresh keeps "+
+				"looking for one; smaller payments are not added together). Do not create your "+
+				"Zenon HTLC against this funding. If you decide to take the partial payment "+
+				"anyway, do it only once your Zenon HTLC has expired and been reclaimed, or was "+
+				"never created: the Recover page builds that redeem from this swap's recovery "+
+				"file, and broadcasting it publishes the secret",
+				sw.Funding.Value, sw.AmountSats)
+		}
+		return nil, fmt.Errorf("not redeeming: %s", blocker)
 	}
 	destAddr, err = payoutAddress(sw, destAddr)
 	if err != nil {
 		return nil, err
 	}
-	if now := time.Now().Unix(); now >= sw.LockTime {
-		sw.log("WARNING: redeeming after the timelock at %s. The counterparty can broadcast "+
-			"their refund now, so this is a race -- if it loses, treat the Bitcoin leg as gone.",
-			time.Unix(sw.LockTime, 0).UTC().Format(time.RFC3339))
+	if !sw.RedeemRevealsSecret() {
+		if now := time.Now().Unix(); now >= sw.LockTime {
+			sw.log("WARNING: redeeming after the timelock at %s. The counterparty can broadcast "+
+				"their refund now, so this is a race -- if it loses, treat the Bitcoin leg as gone.",
+				time.Unix(sw.LockTime, 0).UTC().Format(time.RFC3339))
+		}
 	}
 	params, err := sw.Params()
 	if err != nil {
@@ -1193,13 +1208,62 @@ func (m *Manager) Redeem(ctx context.Context, id, destAddr string) (*Swap, error
 	if err := bindFunding(ctx, backend, sw, params); err != nil {
 		return nil, fmt.Errorf("not redeeming: %w", err)
 	}
+	// When this redeem would be the first publication of the secret, re-read
+	// the funding output live from the chain to verify it is still unspent,
+	// covers the agreed amount, and is at least commitConfirmations deep, and
+	// re-check the locktime safety margin after the chain round-trip.
+	if sw.RedeemRevealsSecret() {
+		if err := checkFundingOnChainFor(ctx, backend, sw, commitConfirmations, "publishing your secret"); err != nil {
+			return nil, fmt.Errorf("not redeeming: %w", err)
+		}
+		if reason, blocker := sw.RedeemBlockerAt(m.nowTime()); reason != "" {
+			return nil, fmt.Errorf("not redeeming: %s", blocker)
+		}
+	}
 	feeRate, err := backend.FeeRate(ctx, 3)
-	if err != nil {
-		feeRate = 2.0
+	if err != nil || feeRate <= 0 {
+		// On mainnet (including an empty Network, which NetworkParams treats
+		// as mainnet), never broadcast a secret-revealing redeem without a
+		// live near-target fee estimate: a low fallback rate during a fee
+		// spike can leave the redeem unconfirmed past the locktime after
+		// publishing the secret. On explicit test networks (regtest/signet/
+		// testnet) where Esplora often returns an empty fee-estimate map
+		// (ErrNoFeeEstimate), allow the 2.0 sat/vB floor while still refusing
+		// real transport/node errors.
+		isMainnet := sw.Network == "" || sw.Network == "mainnet"
+		if sw.RedeemRevealsSecret() {
+			if err != nil && errors.Is(err, chain.ErrNoFeeEstimate) && !isMainnet {
+				feeRate = 2.0
+				sw.log("Bitcoin test network (%s) returned no fee estimate; using %.1f sat/vB floor",
+					sw.Network, feeRate)
+			} else if err != nil {
+				return nil, fmt.Errorf("not redeeming: could not read a live Bitcoin fee estimate "+
+					"before publishing your secret (%w); retry once the node answers or use the "+
+					"Recover page with an explicit fee rate", err)
+			} else {
+				return nil, errors.New("not redeeming: Bitcoin node returned no usable fee estimate " +
+					"before publishing your secret; retry once the node answers or use the Recover " +
+					"page with an explicit fee rate")
+			}
+		} else {
+			feeRate = 2.0
+		}
 	}
 	spend, err := BuildRedeem(sw.Contract, *sw.Funding, sw.Key, sw.Secret, destAddr, feeRate, params)
 	if err != nil {
 		return nil, err
+	}
+	// Persist the latest signed redeem attempt BEFORE broadcasting on a
+	// secret-revealing leg so if the broadcast relays but the HTTP reply times
+	// out, the recovery file records redeemAttemptTxid for the user to inspect
+	// on an explorer. State remains StateFunded until Broadcast succeeds so a
+	// failed broadcast is NOT treated as proven secret publication.
+	if sw.RedeemRevealsSecret() {
+		sw.RedeemTx = spend
+		sw.log("broadcasting redeem %s (%d sat fee at %.2f sat/vB)", spend.TxID, spend.Fee, feeRate)
+		if serr := m.Store.Save(sw); serr != nil {
+			return nil, serr
+		}
 	}
 	txid, err := backend.Broadcast(ctx, spend.RawHex)
 	if err != nil {

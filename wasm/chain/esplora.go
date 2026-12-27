@@ -24,7 +24,9 @@ package chain
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
@@ -32,6 +34,13 @@ import (
 
 	"github.com/zenon/ferry-web/wasm/httpx"
 )
+
+// ErrNoFeeEstimate is returned by FeeRate when the Esplora backend answered
+// successfully but had no usable confirmation-target fee estimate near the
+// requested target (for example an empty map on signet/regtest or only
+// week-long targets during a fee spike). Callers that want a fallback floor
+// handle this error explicitly instead of silently receiving 1 sat/vB.
+var ErrNoFeeEstimate = errors.New("no usable fee estimate returned by Bitcoin node")
 
 // Client is an Esplora REST client.
 type Client struct {
@@ -236,32 +245,57 @@ func truncate(s string, n int) string {
 	return s[:n] + "…"
 }
 
-// FeeRate returns a sat/vB fee estimate for the given confirmation target,
-// falling back to a sane floor when the source has no estimate (common on
-// testnet and signet, where the map is frequently empty).
+// FeeRate returns a sat/vB fee estimate for the given confirmation target.
+//
+// It prefers the exact target, then the closest slower target within a bounded
+// horizon (max(blocks*2, blocks+3), so a 1008-block weekly rate is never used
+// for a 3-block urgent spend), then the closest faster target (< blocks, which
+// pays more rather than risking a stuck transaction). When no usable positive
+// finite estimate exists, it returns ErrNoFeeEstimate so callers decide
+// explicitly whether a fallback is safe.
 func (c *Client) FeeRate(ctx context.Context, blocks int) (float64, error) {
+	if blocks <= 0 {
+		blocks = 1
+	}
 	var est map[string]float64
 	if err := c.getJSON(ctx, "/fee-estimates", &est); err != nil {
 		return 0, err
 	}
-	if v, ok := est[strconv.Itoa(blocks)]; ok && v > 0 {
+	valid := func(v float64) bool {
+		return v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0)
+	}
+	if v, ok := est[strconv.Itoa(blocks)]; ok && valid(v) {
 		return v, nil
 	}
-	// Pick the closest available target at or above the requested one.
+	maxTarget := max(blocks*2, blocks+3)
+	// First: closest target in [blocks, maxTarget].
 	best, bestTarget := 0.0, 0
 	for k, v := range est {
 		t, err := strconv.Atoi(k)
-		if err != nil || v <= 0 {
+		if err != nil || !valid(v) || t < blocks || t > maxTarget {
 			continue
 		}
-		if t >= blocks && (bestTarget == 0 || t < bestTarget) {
+		if bestTarget == 0 || t < bestTarget {
 			best, bestTarget = v, t
 		}
 	}
 	if best > 0 {
 		return best, nil
 	}
-	return 1.0, nil // minimum relay floor
+	// Second: closest faster target in [1, blocks-1] (higher fee, safer than stalling).
+	for k, v := range est {
+		t, err := strconv.Atoi(k)
+		if err != nil || !valid(v) || t < 1 || t >= blocks {
+			continue
+		}
+		if bestTarget == 0 || t > bestTarget {
+			best, bestTarget = v, t
+		}
+	}
+	if best > 0 {
+		return best, nil
+	}
+	return 0, fmt.Errorf("%w for target %d blocks", ErrNoFeeEstimate, blocks)
 }
 
 // Broadcast publishes a signed raw transaction and returns its txid.
