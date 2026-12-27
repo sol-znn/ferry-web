@@ -200,10 +200,16 @@ type ZenonLeg struct {
 	ExpirationHours   int `json:"expirationHours,omitempty"`
 	ExpirationSeconds int `json:"expirationSeconds,omitempty"`
 
-	ExpirationTime int64  `json:"expirationTime,omitempty"`
-	HashType       int    `json:"hashType"`
-	KeyMaxSize     int    `json:"keyMaxSize"`
-	Verified       bool   `json:"verified"`
+	ExpirationTime int64 `json:"expirationTime,omitempty"`
+	HashType       int   `json:"hashType"`
+	KeyMaxSize     int   `json:"keyMaxSize"`
+	Verified       bool  `json:"verified"`
+	// VerifiedHtlcID records the HTLC id that has previously passed
+	// verification on this swap. Kept separately from Verified so that if
+	// re-verifying the real HTLC later clears Verified (for instance, with
+	// under two hours left), a failing decoy id from a peer still cannot
+	// displace it.
+	VerifiedHtlcID string `json:"verifiedHtlcId,omitempty"`
 	VerifyError    string `json:"verifyError,omitempty"`
 	// VerifyPending means the id has not been checked against the chain YET --
 	// not that the check failed.
@@ -383,6 +389,23 @@ func (s *Swap) RedeemRevealsSecret() bool {
 	return s.Leg == LegReceive && s.Role == RoleInitiator
 }
 
+// UnlockRevealsSecret reports whether unlocking the counterparty's Zenon HTLC
+// would be the FIRST publication of the secret. That is the initiator on the
+// send leg: they generated the secret and locked Bitcoin, and unlocking the
+// participant's Zenon HTLC publishes the preimage so the participant can take
+// the Bitcoin.
+//
+// The participant on the send leg is the opposite case: they funded Bitcoin and
+// only hold the preimage because the initiator already revealed it (typically
+// by redeeming the Bitcoin contract). Their unlock exposes nothing new, so
+// holding it back on pre-commitment time checks (2-hour MinRemaining, leg
+// ordering) or a stale stored verdict would only block them from claiming ZNN
+// before the HTLC expires. Token and amount mismatches still require explicit
+// confirmation so a decoy HTLC cannot hijack the claim.
+func (s *Swap) UnlockRevealsSecret() bool {
+	return s.Leg == LegSend && s.Role == RoleInitiator
+}
+
 // FundingShort reports that the contract holds less than was agreed.
 func (s *Swap) FundingShort() bool {
 	return s.Funding != nil && s.Funding.Value < s.AmountSats
@@ -524,9 +547,16 @@ func (s *Swap) withdrawStaleVerdict() {
 	}
 	missing := s.MissingZenonTerms()
 	if len(missing) == 0 {
+		// Pre-upgrade records that passed complete verification had no
+		// VerifiedHtlcID field yet; backfill it on load so a peer's decoy id
+		// cannot displace the established HTLC later.
+		if s.Zenon.VerifiedHtlcID == "" && strings.TrimSpace(s.Zenon.HtlcID) != "" {
+			s.Zenon.VerifiedHtlcID = strings.TrimSpace(s.Zenon.HtlcID)
+		}
 		return
 	}
 	s.Zenon.Verified = false
+	s.Zenon.VerifiedHtlcID = ""
 	s.Zenon.VerifyPending = false
 	s.Zenon.VerifyError = "verified by an earlier release against incomplete terms: " +
 		strings.Join(missingReasons(missing), "; ") + ". Add them to the swap and verify again"

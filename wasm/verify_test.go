@@ -572,7 +572,7 @@ func TestStaleVerdictsDoNotUnlock(t *testing.T) {
 	// planUnlock, handed the record as the old release left it in memory:
 	// refused over the missing term before anything else.
 	plan := &walletBlockPlan{Block: newWalletBlock(69, f03Mine)}
-	err = planUnlock(t.Context(), m, stale, f03Mine, plan)
+	err = planUnlock(t.Context(), m, stale, f03Mine, false, plan)
 	if err == nil || !strings.Contains(err.Error(), "no Zenon address of your own") {
 		t.Errorf("an unlock was planned over a missing term: %v", err)
 	}
@@ -591,7 +591,7 @@ func TestStaleVerdictsDoNotUnlock(t *testing.T) {
 			HtlcID: f03HtlcID, Verified: true},
 	}
 	plan = &walletBlockPlan{Block: newWalletBlock(69, f03Mine)}
-	err = planUnlock(t.Context(), m, complete, f03Mine, plan)
+	err = planUnlock(t.Context(), m, complete, f03Mine, false, plan)
 	if err == nil || !strings.Contains(err.Error(), "does not pass verification now") {
 		t.Errorf("an unlock was planned on a stale verified flag: %v", err)
 	}
@@ -601,7 +601,7 @@ func TestStaleVerdictsDoNotUnlock(t *testing.T) {
 	// And once the entry really pays this user, the unlock is planned.
 	paysTo = f03Mine
 	plan = &walletBlockPlan{Block: newWalletBlock(69, f03Mine)}
-	if err := planUnlock(t.Context(), m, complete, f03Mine, plan); err != nil {
+	if err := planUnlock(t.Context(), m, complete, f03Mine, false, plan); err != nil {
 		t.Fatalf("a good unlock was refused: %v", err)
 	}
 	if plan.Block.Data == "" {
@@ -687,7 +687,7 @@ func TestUnlockLookupFailureAndZeroRepair(t *testing.T) {
 			HtlcID: f03HtlcID, Verified: true},
 	}
 	plan := &walletBlockPlan{Block: newWalletBlock(69, f03Mine)}
-	if err := planUnlock(t.Context(), m, sw, f03Mine, plan); err == nil ||
+	if err := planUnlock(t.Context(), m, sw, f03Mine, false, plan); err == nil ||
 		!strings.Contains(err.Error(), "could not re-read") {
 		t.Errorf("an unlock was planned though the entry could not be read: %v", err)
 	}
@@ -761,5 +761,398 @@ func TestOfferZenonFieldsAreValidatedAtDecode(t *testing.T) {
 		if _, err := DecodeOffer(enc); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+// Once the counterparty has revealed the preimage (participant on LegSend),
+// planUnlock must NOT block claiming a live HTLC paying our address over
+// pre-commitment time checks (2h MinRemaining, leg ordering) or a stale stored
+// verdict, while still refusing expired, wrong-recipient, wrong-hash,
+// wrong-id, un-unlockable, or unconfirmed short/wrong-token decoy HTLCs. For
+// the initiator (whose unlock is the FIRST publication of the secret), all
+// strict checks must remain enforced.
+func TestPublicPreimageUnlockAllowsParticipantBeforeExpiryAndKeepsInitiatorStrict(t *testing.T) {
+	secret, hash, _ := NewSecret()
+	const htlcID = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+	const wrongID = "edededededededededededededededededededededededededededededededed"
+	const decoyToken = "zts1qsrxxxxxxxxxxxxxmrhjll"
+	now := time.Now().Unix()
+
+	htlcRespID := htlcID
+	htlcExp := now + 300 // only 5 minutes left (well under 2h MinRemaining)
+	htlcRecipient := f03Mine
+	htlcSender := f03Attacker
+	htlcHashLock := hash
+	htlcHashType := uint8(znn.HashTypeSHA256)
+	htlcKeyMaxSize := uint8(32)
+	htlcToken := znn.ZnnTokenStandard
+	htlcAmount := "1000000000" // 10 ZNN (full agreed amount)
+
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		reply := func(res any) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": res})
+		}
+		switch req.Method {
+		case "embedded.htlc.getById":
+			reply(map[string]any{
+				"id": htlcRespID, "timeLocked": htlcSender, "hashLocked": htlcRecipient,
+				"tokenStandard": htlcToken, "amount": htlcAmount,
+				"expirationTime": htlcExp, "hashType": htlcHashType,
+				"keyMaxSize": htlcKeyMaxSize,
+				"hashLock":   base64.StdEncoding.EncodeToString(htlcHashLock),
+			})
+		case "ledger.getFrontierMomentum":
+			reply(map[string]any{"timestamp": now, "height": 100})
+		case "embedded.token.getByZts":
+			reply(map[string]any{"tokenStandard": znn.ZnnTokenStandard, "decimals": 8, "symbol": "ZNN"})
+		default:
+			reply(nil)
+		}
+	}))
+	t.Cleanup(node.Close)
+
+	m := &Manager{Store: NewStore(NewMemStorage()), Znn: znn.New(node.URL), Network: "regtest"}
+	myKey, peerKey := mustKey(t), mustKey(t)
+	lockFuture := now + 24*3600
+	contract, _ := BuildContract(myKey.PKH, peerKey.PKH, lockFuture, hash)
+
+	mkSendSwap := func(role Role, verified bool, amountDisplay string) *Swap {
+		return &Swap{
+			ID: "cc01000000000001", Network: "regtest", Role: role, Leg: LegSend,
+			State: StateRedeemed, Key: myKey, CounterpartyPKH: peerKey.PKH,
+			Secret: secret, SecretHash: hash, AmountSats: 400_000,
+			LockTime: lockFuture, Contract: contract,
+			Zenon: ZenonLeg{
+				SelfAddress: f03Mine, PeerAddress: f03Attacker,
+				TokenStandard: znn.ZnnTokenStandard, AmountDisplay: amountDisplay,
+				HtlcID: htlcID, Verified: verified,
+			},
+		}
+	}
+
+	// 0. Participant with a fully verified, >2h, properly ordered HTLC:
+	// builds cleanly with Discrepancy=false so Auto Mode can proceed.
+	htlcExp = lockFuture + 4*3600
+	partClean := mkSendSwap(RoleParticipant, true, "10")
+	plan := &walletBlockPlan{Action: "unlock", Block: newWalletBlock(69, f03Mine)}
+	if err := planUnlock(t.Context(), m, partClean, f03Mine, false, plan); err != nil {
+		t.Fatalf("clean participant unlock failed: %v", err)
+	}
+	if plan.Discrepancy {
+		t.Fatalf("clean participant unlock unexpectedly set Discrepancy=true: %v", plan.Warnings)
+	}
+
+	// 1. Participant with <2h remaining, leg-ordering violation (htlcExp < LockTime+2h),
+	// and Verified=false: MUST build a valid unlock block with clean warnings
+	// (no "so this is a refusal" text) and Discrepancy=true (so Auto Mode halts).
+	htlcExp = now + 300
+	part := mkSendSwap(RoleParticipant, false, "10")
+	plan = &walletBlockPlan{Action: "unlock", Block: newWalletBlock(69, f03Mine)}
+	if err := planUnlock(t.Context(), m, part, f03Mine, false, plan); err != nil {
+		t.Fatalf("participant public-preimage unlock was refused: %v", err)
+	}
+	if plan.Block.Data == "" {
+		t.Fatal("participant unlock block carried no call data")
+	}
+	if !plan.Discrepancy {
+		t.Fatal("expected Discrepancy=true when pre-commitment checks were waived")
+	}
+	for _, w := range plan.Warnings {
+		if strings.Contains(w, "so this is a refusal") {
+			t.Errorf("participant warning echoed refusal wording: %q", w)
+		}
+	}
+
+	// 2. Participant with short amount or wrong token (decoy HTLC):
+	// MUST BE REFUSED by default (allowMismatch=false) so a decoy cannot mark
+	// the leg settled while the real HTLC expires, and allowed ONLY when
+	// allowMismatch=true (explicit user confirmation).
+	htlcAmount = "1" // dust decoy
+	plan = &walletBlockPlan{Action: "unlock", Block: newWalletBlock(69, f03Mine)}
+	if err := planUnlock(t.Context(), m, part, f03Mine, false, plan); err == nil ||
+		!strings.Contains(err.Error(), "without explicit confirmation") {
+		t.Fatalf("short decoy HTLC was not refused without explicit confirmation: %v", err)
+	}
+	plan = &walletBlockPlan{Action: "unlock", Block: newWalletBlock(69, f03Mine)}
+	if err := planUnlock(t.Context(), m, part, f03Mine, true, plan); err != nil {
+		t.Fatalf("explicitly confirmed short HTLC was refused: %v", err)
+	}
+	if !plan.Discrepancy {
+		t.Fatal("explicitly confirmed short HTLC must set Discrepancy=true")
+	}
+
+	htlcAmount = "1000000000"
+	htlcToken = decoyToken
+	plan = &walletBlockPlan{Action: "unlock", Block: newWalletBlock(69, f03Mine)}
+	if err := planUnlock(t.Context(), m, part, f03Mine, false, plan); err == nil ||
+		!strings.Contains(err.Error(), "without explicit confirmation") {
+		t.Fatalf("wrong-token decoy HTLC was not refused without explicit confirmation: %v", err)
+	}
+	plan = &walletBlockPlan{Action: "unlock", Block: newWalletBlock(69, f03Mine)}
+	if err := planUnlock(t.Context(), m, part, f03Mine, true, plan); err != nil {
+		t.Fatalf("explicitly confirmed wrong-token HTLC was refused: %v", err)
+	}
+	htlcToken = znn.ZnnTokenStandard
+
+	// 3. Participant with missing agreed amount and blank SelfAddress:
+	// still allowed when preimage is already public, with explicit warnings and Discrepancy=true.
+	partMissingTerms := mkSendSwap(RoleParticipant, false, "")
+	partMissingTerms.Zenon.SelfAddress = ""
+	plan = &walletBlockPlan{Action: "unlock", Block: newWalletBlock(69, f03Mine)}
+	if err := planUnlock(t.Context(), m, partMissingTerms, f03Mine, false, plan); err != nil {
+		t.Fatalf("participant unlock with missing terms was refused: %v", err)
+	}
+	if !plan.Discrepancy {
+		t.Fatal("missing-terms participant unlock must set Discrepancy=true")
+	}
+	sawNoSelfWarn := false
+	for _, w := range plan.Warnings {
+		if strings.Contains(w, "no Zenon address of your own") {
+			sawNoSelfWarn = true
+		}
+		if strings.Contains(w, "so this is a refusal") {
+			t.Errorf("missing-terms warning echoed refusal wording: %q", w)
+		}
+	}
+	if !sawNoSelfWarn {
+		t.Fatalf("expected blank SelfAddress warning, got %v", plan.Warnings)
+	}
+
+	// 4. Initiator (unlock IS first publication of secret): EVERY strict gate
+	// MUST hold independently (Verified, MissingZenonTerms, <2h MinRemaining,
+	// leg ordering).
+	// 4a. Live HTLC passes Verify, but stored Verified=false -> refused.
+	htlcExp = lockFuture - 3*3600 // valid participant Zenon expiry before initiator's BTC locktime
+	initUnverified := mkSendSwap(RoleInitiator, false, "10")
+	plan = &walletBlockPlan{Action: "unlock", Block: newWalletBlock(69, f03Mine)}
+	if err := planUnlock(t.Context(), m, initUnverified, f03Mine, false, plan); err == nil ||
+		!strings.Contains(err.Error(), "has not passed verification") {
+		t.Fatalf("initiator unlock with Verified=false was not refused: %v", err)
+	}
+	// 4b. Stored Verified=true, but MissingZenonTerms (blank amount) -> refused.
+	initMissing := mkSendSwap(RoleInitiator, true, "")
+	plan = &walletBlockPlan{Action: "unlock", Block: newWalletBlock(69, f03Mine)}
+	if err := planUnlock(t.Context(), m, initMissing, f03Mine, false, plan); err == nil ||
+		!strings.Contains(err.Error(), "not unlocking") {
+		t.Fatalf("initiator unlock with missing terms was not refused: %v", err)
+	}
+	// 4c. Stored Verified=true, ordering valid, but <2h remaining -> refused.
+	htlcExp = now + 300
+	initSw := mkSendSwap(RoleInitiator, true, "10")
+	plan = &walletBlockPlan{Action: "unlock", Block: newWalletBlock(69, f03Mine)}
+	if err := planUnlock(t.Context(), m, initSw, f03Mine, false, plan); err == nil ||
+		!strings.Contains(err.Error(), "expires in") {
+		t.Fatalf("initiator unlock with 5m left was not refused on MinRemaining: %v", err)
+	}
+	if plan.Block.Data != "" {
+		t.Fatal("initiator refusal still packed preimage into block data")
+	}
+	// 4d. Stored Verified=true, >2h left, but expires AFTER initiator's BTC locktime (ordering violation) -> refused.
+	htlcExp = lockFuture + 3*3600
+	plan = &walletBlockPlan{Action: "unlock", Block: newWalletBlock(69, f03Mine)}
+	if err := planUnlock(t.Context(), m, initSw, f03Mine, false, plan); err == nil ||
+		!strings.Contains(err.Error(), "later than") {
+		t.Fatalf("initiator unlock breaking leg ordering was not refused: %v", err)
+	}
+
+	// 5. Participant unlock exact expiry boundary and mandatory validity checks.
+	// 5a. Exact expiry boundary: ExpirationTime == now is refused; now + 1 is allowed.
+	htlcExp = now
+	plan = &walletBlockPlan{Action: "unlock", Block: newWalletBlock(69, f03Mine)}
+	if err := planUnlock(t.Context(), m, part, f03Mine, false, plan); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("HTLC expiring at exactly now was not refused for participant: %v", err)
+	}
+	htlcExp = now + 1
+	plan = &walletBlockPlan{Action: "unlock", Block: newWalletBlock(69, f03Mine)}
+	if err := planUnlock(t.Context(), m, part, f03Mine, false, plan); err != nil {
+		t.Fatalf("HTLC with 1s left was refused for participant: %v", err)
+	}
+
+	// 5b. Node returns a different HTLC ID -> refused.
+	htlcExp = now + 300
+	htlcRespID = wrongID
+	plan = &walletBlockPlan{Action: "unlock", Block: newWalletBlock(69, f03Mine)}
+	if err := planUnlock(t.Context(), m, part, f03Mine, false, plan); err == nil || !strings.Contains(err.Error(), "answered with HTLC") {
+		t.Fatalf("mismatched HTLC ID from node was not refused for participant: %v", err)
+	}
+	htlcRespID = htlcID
+
+	// 5c. Stored SecretHash mismatches Secret -> refused.
+	badHashPart := mkSendSwap(RoleParticipant, false, "10")
+	badHashPart.SecretHash = bytes.Repeat([]byte{0x99}, 32)
+	plan = &walletBlockPlan{Action: "unlock", Block: newWalletBlock(69, f03Mine)}
+	if err := planUnlock(t.Context(), m, badHashPart, f03Mine, false, plan); err == nil || !strings.Contains(err.Error(), "secret hash") {
+		t.Fatalf("mismatched SecretHash was not refused for participant: %v", err)
+	}
+
+	// 5d. Wrong recipient, wrong hashlock, wrong hashType, too-small keyMaxSize -> all refused.
+	htlcRecipient = f03Attacker
+	plan = &walletBlockPlan{Action: "unlock", Block: newWalletBlock(69, f03Mine)}
+	if err := planUnlock(t.Context(), m, part, f03Mine, false, plan); err == nil || !strings.Contains(err.Error(), "not your address") {
+		t.Fatalf("wrong-recipient HTLC was not refused for participant: %v", err)
+	}
+
+	htlcRecipient = f03Mine
+	htlcHashLock = bytes.Repeat([]byte{0xee}, 32)
+	plan = &walletBlockPlan{Action: "unlock", Block: newWalletBlock(69, f03Mine)}
+	if err := planUnlock(t.Context(), m, part, f03Mine, false, plan); err == nil || !strings.Contains(err.Error(), "hashlock") {
+		t.Fatalf("wrong-hashlock HTLC was not refused for participant: %v", err)
+	}
+
+	htlcHashLock = hash
+	htlcHashType = 0
+	plan = &walletBlockPlan{Action: "unlock", Block: newWalletBlock(69, f03Mine)}
+	if err := planUnlock(t.Context(), m, part, f03Mine, false, plan); err == nil || !strings.Contains(err.Error(), "hashType") {
+		t.Fatalf("wrong-hashType HTLC was not refused for participant: %v", err)
+	}
+
+	htlcHashType = znn.HashTypeSHA256
+	htlcKeyMaxSize = 16
+	plan = &walletBlockPlan{Action: "unlock", Block: newWalletBlock(69, f03Mine)}
+	if err := planUnlock(t.Context(), m, part, f03Mine, false, plan); err == nil || !strings.Contains(err.Error(), "keyMaxSize") {
+		t.Fatalf("too-small keyMaxSize HTLC was not refused for participant: %v", err)
+	}
+}
+
+// Regression test for the decoy-HTLC redirect attack: once the real HTLC has
+// passed verification, a peer sending a dust decoy HTLC with the same hashlock
+// must NOT overwrite sw.Zenon.HtlcID — even if re-verifying the real HTLC with
+// under 2 hours left has cleared Verified, and even on a pre-upgrade record
+// loaded without VerifiedHtlcID populated.
+func TestDecoyHtlcCannotOverwritePreviouslyVerifiedHtlc(t *testing.T) {
+	secret, hash, _ := NewSecret()
+	const realID = "1111111111111111111111111111111111111111111111111111111111111111"
+	const decoyID = "2222222222222222222222222222222222222222222222222222222222222222"
+	now := time.Now().Unix()
+	lockFuture := now + 24*3600
+	realExp := lockFuture + 4*3600
+
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any               `json:"id"`
+			Method string            `json:"method"`
+			Params []json.RawMessage `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		reply := func(res any) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": res})
+		}
+		switch req.Method {
+		case "embedded.htlc.getById":
+			var id string
+			if len(req.Params) > 0 {
+				_ = json.Unmarshal(req.Params[0], &id)
+			}
+			if id == realID {
+				reply(map[string]any{
+					"id": realID, "timeLocked": f03Attacker, "hashLocked": f03Mine,
+					"tokenStandard": znn.ZnnTokenStandard, "amount": "1000000000",
+					"expirationTime": realExp, "hashType": znn.HashTypeSHA256,
+					"keyMaxSize": 32, "hashLock": base64.StdEncoding.EncodeToString(hash),
+				})
+				return
+			}
+			// Decoy HTLC: same hashlock and payee, 1 base unit.
+			reply(map[string]any{
+				"id": decoyID, "timeLocked": f03Attacker, "hashLocked": f03Mine,
+				"tokenStandard": znn.ZnnTokenStandard, "amount": "1",
+				"expirationTime": realExp, "hashType": znn.HashTypeSHA256,
+				"keyMaxSize": 32, "hashLock": base64.StdEncoding.EncodeToString(hash),
+			})
+		case "ledger.getFrontierMomentum":
+			reply(map[string]any{"timestamp": now, "height": 100})
+		case "embedded.token.getByZts":
+			reply(map[string]any{"tokenStandard": znn.ZnnTokenStandard, "decimals": 8, "symbol": "ZNN"})
+		default:
+			reply(nil)
+		}
+	}))
+	t.Cleanup(node.Close)
+
+	store := NewStore(NewMemStorage())
+	m := &Manager{Store: store, Znn: znn.New(node.URL), Network: "regtest"}
+	myKey, peerKey := mustKey(t), mustKey(t)
+	contract, _ := BuildContract(myKey.PKH, peerKey.PKH, lockFuture, hash)
+
+	sw := &Swap{
+		ID: "deca000000000001", Network: "regtest", Role: RoleParticipant, Leg: LegSend,
+		State: StateFunded, Key: myKey, CounterpartyPKH: peerKey.PKH,
+		Secret: secret, SecretHash: hash, AmountSats: 400_000,
+		LockTime: lockFuture, Contract: contract,
+		Zenon: ZenonLeg{
+			SelfAddress: f03Mine, PeerAddress: f03Attacker,
+			TokenStandard: znn.ZnnTokenStandard, AmountDisplay: "10",
+		},
+	}
+	if err := store.Save(sw); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	// 1. Verify the real HTLC -> passes, records VerifiedHtlcID.
+	got, _, err := m.VerifyZenon(t.Context(), sw.ID, realID)
+	if err != nil || !got.Zenon.Verified || got.Zenon.VerifiedHtlcID != realID {
+		t.Fatalf("real HTLC did not verify cleanly: err=%v verified=%v verifiedId=%q",
+			err, got.Zenon.Verified, got.Zenon.VerifiedHtlcID)
+	}
+
+	// 2. Attacker sends decoy HTLC while real one is verified -> MUST NOT overwrite.
+	got, _, err = m.VerifyZenon(t.Context(), sw.ID, decoyID)
+	if err == nil {
+		t.Fatal("decoy HTLC unexpectedly passed verification")
+	}
+	if got.Zenon.HtlcID != realID || !got.Zenon.Verified {
+		t.Fatalf("decoy overwrote verified HTLC: id=%q verified=%v", got.Zenon.HtlcID, got.Zenon.Verified)
+	}
+
+	// 3. Time advances so the real HTLC has <2h left; re-verifying realID clears Verified,
+	// but VerifiedHtlcID must remain realID so a subsequent decoy STILL cannot replace it.
+	realExp = now + 300
+	got, _, err = m.VerifyZenon(t.Context(), sw.ID, realID)
+	if err == nil || got.Zenon.Verified {
+		t.Fatalf("re-verifying realID with 5m left should clear Verified: err=%v verified=%v", err, got.Zenon.Verified)
+	}
+	if got.Zenon.VerifiedHtlcID != realID {
+		t.Fatalf("VerifiedHtlcID was lost on <2h re-verify: got %q", got.Zenon.VerifiedHtlcID)
+	}
+	got, _, err = m.VerifyZenon(t.Context(), sw.ID, decoyID)
+	if err == nil {
+		t.Fatal("decoy HTLC unexpectedly passed verification after <2h re-verify")
+	}
+	if got.Zenon.HtlcID != realID {
+		t.Fatalf("decoy overwrote real HTLC after <2h cleared Verified: got %q", got.Zenon.HtlcID)
+	}
+
+	// 4. Pre-upgrade record loaded with Verified=true and VerifiedHtlcID="" gets backfilled on Load.
+	legacy := &Swap{
+		ID: "deca000000000002", Network: "regtest", Role: RoleParticipant, Leg: LegSend,
+		State: StateFunded, Key: myKey, CounterpartyPKH: peerKey.PKH,
+		Secret: secret, SecretHash: hash, AmountSats: 400_000,
+		LockTime: lockFuture, Contract: contract,
+		Zenon: ZenonLeg{
+			SelfAddress: f03Mine, PeerAddress: f03Attacker,
+			TokenStandard: znn.ZnnTokenStandard, AmountDisplay: "10",
+			HtlcID: realID, Verified: true, // VerifiedHtlcID intentionally omitted
+		},
+	}
+	if err := store.Save(legacy); err != nil {
+		t.Fatalf("Save legacy: %v", err)
+	}
+	loaded, err := store.Load(legacy.ID)
+	if err != nil {
+		t.Fatalf("Load legacy: %v", err)
+	}
+	if loaded.Zenon.VerifiedHtlcID != realID {
+		t.Fatalf("expected VerifiedHtlcID backfill on Load, got %q", loaded.Zenon.VerifiedHtlcID)
+	}
+	got, _, _ = m.VerifyZenon(t.Context(), legacy.ID, decoyID)
+	if got.Zenon.HtlcID != realID {
+		t.Fatalf("decoy overwrote pre-upgrade verified HTLC: got %q", got.Zenon.HtlcID)
 	}
 }

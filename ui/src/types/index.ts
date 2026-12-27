@@ -77,6 +77,7 @@ export interface ZenonLeg {
   hashType: number
   keyMaxSize: number
   verified: boolean
+  verifiedHtlcId?: string
   verifyError?: string
   /** Not checked against the chain YET — not checked and found wanting. */
   verifyPending?: boolean
@@ -530,6 +531,9 @@ export interface WalletBlockPlan {
   summary: string
   /** True and worth knowing, but not a refusal — those come back as errors. */
   warnings?: string[]
+  /** True when a public-preimage participant unlock waived pre-commitment
+   *  checks; Auto Mode stops before signing so the user reviews the warning. */
+  discrepancy?: boolean
 
   /** The account this plan was built for, to compare against the wallet's. */
   signer: string

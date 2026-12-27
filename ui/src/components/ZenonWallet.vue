@@ -68,6 +68,15 @@ const error = ref('')
 const notice = ref('')
 const preparing = ref(false)
 const checking = ref(false)
+const signing = ref(false)
+const confirmMismatch = ref(false)
+
+const mismatchRefusal = computed(
+  () =>
+    props.action === 'unlock' &&
+    props.swap.role === 'participant' &&
+    /without explicit confirmation/i.test(error.value),
+)
 
 /**
  * The wallet state the plan on screen was built against. A plan is a proposal
@@ -100,6 +109,8 @@ watch(
     () => props.swap.id,
     () => props.swap.lockTime,
     () => props.swap.zenon?.htlcId,
+    () => props.swap.zenon?.verified,
+    () => props.swap.zenon?.expirationTime,
     // The Bitcoin funding this create answers moving -- reorganised out,
     // replaced, spent -- is the third way. The block is not wrong, but the
     // reason to sign it has gone.
@@ -108,6 +119,7 @@ watch(
   () => {
     plan.value = null
     sync.value = null
+    confirmMismatch.value = false
   },
 )
 
@@ -121,8 +133,19 @@ const label = computed(
 )
 
 const busy = computed(
-  () => preparing.value || checking.value || walletSending.value || Boolean(props.disabled),
+  () =>
+    preparing.value ||
+    checking.value ||
+    signing.value ||
+    walletSending.value ||
+    Boolean(props.disabled),
 )
+
+function cancelPlan() {
+  if (signing.value || walletSending.value) return
+  plan.value = null
+  confirmMismatch.value = false
+}
 
 /**
  * Check the wallet against this page, and refuse rather than warn. `ok` is false
@@ -150,7 +173,7 @@ async function checkSync(): Promise<WalletSync> {
   }
 }
 
-async function prepare() {
+async function prepare(): Promise<WalletBlockPlan | null> {
   error.value = ''
   notice.value = ''
   plan.value = null
@@ -158,15 +181,26 @@ async function prepare() {
   try {
     if (!walletConnected.value) await walletConnect()
     await checkSync()
-    plan.value = await api.walletBlock(
+    const epochBefore = walletEpoch.value
+    const built = await api.walletBlock(
       props.swap.id,
       props.action,
       walletIdentity(),
       settings.value,
+      confirmMismatch.value ? {allowMismatch: true} : undefined,
     )
-    planEpoch.value = walletEpoch.value
+    if (walletEpoch.value !== epochBefore || walletAddress.value !== built.signer) {
+      throw new Error(
+        `The wallet changed while building this block (built for ${built.signer}, now ` +
+          `${walletAddress.value || 'no account'}). Nothing was sent — try again.`,
+      )
+    }
+    plan.value = built
+    planEpoch.value = epochBefore
+    return built
   } catch (err) {
     error.value = err instanceof Error ? err.message : String(err)
+    return null
   } finally {
     preparing.value = false
   }
@@ -194,8 +228,10 @@ async function retry() {
 }
 
 async function sign() {
+  if (signing.value || walletSending.value) return
   const current = plan.value
   if (!current) return
+  signing.value = true
   error.value = ''
   notice.value = ''
   try {
@@ -203,8 +239,14 @@ async function sign() {
     // have been switched in the time it took to read the summary, and the
     // extension announces that only sometimes — so the state is re-read rather
     // than assumed to be the one prepare() saw.
+    const epochBeforeSync = walletEpoch.value
     await checkSync()
-    if (walletEpoch.value !== planEpoch.value || walletAddress.value !== current.signer) {
+    if (
+      walletEpoch.value !== planEpoch.value ||
+      walletEpoch.value !== epochBeforeSync ||
+      walletAddress.value !== current.signer ||
+      plan.value !== current
+    ) {
       plan.value = null
       throw new Error(
         `This block was built for ${current.signer} and the wallet now has ` +
@@ -230,9 +272,61 @@ async function sign() {
             `is settled again.`,
         )
       }
+      if (walletEpoch.value !== planEpoch.value || plan.value !== current) {
+        plan.value = null
+        throw new Error('The wallet or swap changed while re-checking funding. Try again.')
+      }
     }
 
-    const sent = await walletSend(current.block)
+    let toSend = current
+    // For an unlock, re-run planUnlock right before walletSend so a stale
+    // prepared block (left on screen while reading, or behind "Try signing
+    // again") cannot publish the preimage against an HTLC that has since
+    // expired, fallen under the initiator's minimum remaining time, or been
+    // reclaimed. Capture the wallet epoch BEFORE the await so a node/chain/
+    // account switch during the rebuild is caught rather than masked.
+    if (props.action === 'unlock') {
+      const epochBeforeRebuild = walletEpoch.value
+      try {
+        toSend = await api.walletBlock(
+          props.swap.id,
+          'unlock',
+          walletIdentity(),
+          settings.value,
+          confirmMismatch.value ? {allowMismatch: true} : undefined,
+        )
+      } catch (err) {
+        plan.value = null
+        const why = err instanceof Error ? err.message : String(err)
+        const note =
+          props.swap.role === 'initiator'
+            ? 'The prepared unlock block has been discarded so the preimage is not published ' +
+              'against an invalid, short-lived, or expired HTLC.'
+            : 'The prepared unlock block has been discarded. Check the HTLC status and try again.'
+        throw new Error(`Not sent: ${why} ${note}`)
+      }
+      if (
+        walletEpoch.value !== epochBeforeRebuild ||
+        walletAddress.value !== toSend.signer ||
+        plan.value !== current
+      ) {
+        plan.value = null
+        throw new Error(
+          `The wallet or swap changed while re-checking this unlock (built for ${toSend.signer}, ` +
+            `now ${walletAddress.value || 'no account'}). Nothing was sent — check it again.`,
+        )
+      }
+      plan.value = toSend
+      planEpoch.value = epochBeforeRebuild
+      if (!current.discrepancy && toSend.discrepancy) {
+        throw new Error(
+          'The HTLC status changed while waiting to sign. Review the warning above before ' +
+            'signing again.',
+        )
+      }
+    }
+
+    const sent = await walletSend(toSend.block)
     // What comes back next is checked, not believed — twice over. The block as
     // published is diffed against the block as proposed, which is the only way
     // to catch a wallet that signed with an account other than the one it
@@ -244,9 +338,10 @@ async function sign() {
       sent.hash,
       walletAddress.value,
       settings.value,
-      {proposed: current.block, signed: sent.signed},
+      {proposed: toSend.block, signed: sent.signed},
     )
     plan.value = null
+    confirmMismatch.value = false
     emit('done', result.swap)
     if (result.error) {
       // Almost always "not on the chain yet": an account block takes a momentum
@@ -263,6 +358,8 @@ async function sign() {
     }
   } catch (err) {
     error.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    signing.value = false
   }
 }
 
@@ -289,9 +386,16 @@ async function autoRun() {
   // on offering it, and this picks up the moment it is done.
   if (!walletConnected.value) return
   if (!autoMode.claim(props.swap.id, `zenon:${props.action}`)) return
-  await prepare()
-  if (error.value || !plan.value) {
+  const built = await prepare()
+  if (error.value || !built) {
     autoMode.halt(props.swap.id, error.value || `could not build the ${props.action} block`)
+    return
+  }
+  if (built.discrepancy) {
+    autoMode.halt(
+      props.swap.id,
+      'unlock has verification warnings — review the prepared block above before signing manually',
+    )
     return
   }
   await sign()
@@ -433,10 +537,16 @@ watch(
         </div>
       </details>
       <div class="flex flex-wrap gap-2">
-        <Button size="sm" :disabled="walletSending" @click="sign">
-          {{ walletSending ? 'Waiting for the wallet…' : 'Sign and publish in Syrius' }}
+        <Button size="sm" :disabled="signing || walletSending" @click="sign">
+          {{
+            walletSending
+              ? 'Waiting for the wallet…'
+              : signing
+                ? 'Re-checking…'
+                : 'Sign and publish in Syrius'
+          }}
         </Button>
-        <Button variant="ghost" size="sm" :disabled="walletSending" @click="plan = null">
+        <Button variant="ghost" size="sm" :disabled="signing || walletSending" @click="cancelPlan">
           Cancel
         </Button>
       </div>
@@ -460,10 +570,26 @@ watch(
            twice on one card. The retry button still belongs here regardless
            of which one explains the failure. -->
       <p v-if="!sync || sync.ok" class="text-xs text-destructive">{{ error }}</p>
+      <label
+        v-if="mismatchRefusal && !plan"
+        class="flex cursor-pointer items-start gap-2 rounded-md border border-warning/50 bg-warning/10 p-2 text-xs text-foreground"
+      >
+        <input v-model="confirmMismatch" type="checkbox" class="mt-0.5 shrink-0" />
+        <span>
+          I checked <strong>Find it</strong> and confirm I want to unlock this short or wrong-token
+          HTLC anyway (unlocking marks this leg settled).
+        </span>
+      </label>
       <div>
         <Button variant="outline" size="sm" :disabled="busy || walletSending" @click="retry">
           <RotateCwIcon />
-          {{ plan ? 'Try signing again' : `Try again — ${label.toLowerCase()}` }}
+          {{
+            plan
+              ? 'Try signing again'
+              : confirmMismatch
+                ? 'Build unlock anyway'
+                : `Try again — ${label.toLowerCase()}`
+          }}
         </Button>
       </div>
     </div>

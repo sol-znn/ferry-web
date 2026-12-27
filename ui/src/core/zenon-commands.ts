@@ -228,13 +228,21 @@ export function znnCommands(sw: Swap, ctx: CommandContext = {}): string {
     const id = sw.zenon?.htlcId || '<their htlc id>'
     lines.push(
       ...comment(
-        'The counterparty creates the Zenon HTLC. Unlocking it publishes the preimage, ' +
-          'which is what lets them take the Bitcoin -- so it is only safe against an HTLC ' +
-          'that has passed verification, and this page will not print an unlock command: use ' +
-          'the wallet button above, which verifies the HTLC against the node before it builds ' +
-          'the block. If you must use znn-cli, press Verify HTLC above first and act only on ' +
-          'a green verdict; then htlc.unlock takes the id below and the preimage shown on the ' +
-          'card.',
+        sw.btcLegIsInitiators
+          ? 'The counterparty creates the Zenon HTLC. Unlocking it publishes the preimage, ' +
+              'which is what lets them take the Bitcoin -- so it is only safe against an HTLC ' +
+              'that has passed verification, and this page will not print an unlock command: use ' +
+              'the wallet button above, which verifies the HTLC against the node before it builds ' +
+              'the block. If you must use znn-cli, press Verify HTLC above first and act only on ' +
+              'a green verdict; then htlc.unlock takes the id below and the preimage shown on the ' +
+              'card.'
+          : 'The counterparty created the Zenon HTLC and has already published the preimage on ' +
+              'Bitcoin, so this page will not print an unlock command: use the wallet button ' +
+              'above, which checks the live HTLC id, token, amount, payee and expiry right before ' +
+              'signing. If you must use znn-cli, confirm the HTLC id, token and amount match the ' +
+              'swap (a live HTLC paying your address can still be unlocked until expiry even with ' +
+              'under 2 hours left); then htlc.unlock takes the id below and the preimage shown on ' +
+              'the card.',
       ),
     )
     lines.push(...comment(`  htlc id    ${id}`))

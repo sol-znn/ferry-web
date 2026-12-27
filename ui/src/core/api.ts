@@ -111,6 +111,7 @@ export const api = {
     action: WalletAction,
     wallet: {address: string; chainId?: number; nodeUrl?: string},
     settings: Settings,
+    opts?: {allowMismatch?: boolean},
   ) =>
     wasmCall<WalletBlockPlan>('walletBlock', {
       id,
@@ -119,6 +120,7 @@ export const api = {
       chainId: wallet.chainId,
       nodeUrl: wallet.nodeUrl,
       settings,
+      ...(opts ?? {}),
     }),
 
   /**

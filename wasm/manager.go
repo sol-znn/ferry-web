@@ -1448,6 +1448,7 @@ func (m *Manager) SetZenonTerms(ctx context.Context, id, self, peer, amount stri
 	}
 	if changed && sw.Zenon.HtlcID != "" {
 		sw.Zenon.Verified = false
+		sw.Zenon.VerifiedHtlcID = ""
 		sw.Zenon.VerifyError = ""
 		sw.Zenon.VerifyPending = false
 		sw.log("the Zenon terms changed, so HTLC %s must be verified again", sw.Zenon.HtlcID)
@@ -1480,6 +1481,12 @@ func (m *Manager) VerifyZenon(ctx context.Context, id, htlcID string) (*Swap, *z
 	if htlcID == "" {
 		return nil, nil, errors.New("a Zenon HTLC id is required")
 	}
+	existingID := strings.TrimSpace(sw.Zenon.HtlcID)
+	sameID := existingID != "" && sameHtlcID(existingID, htlcID)
+	hasEstablished := existingID != "" && (sw.Zenon.Verified ||
+		(sw.Zenon.VerifiedHtlcID != "" && sameHtlcID(sw.Zenon.VerifiedHtlcID, existingID)) ||
+		sw.Zenon.UnlockHash != "" || sw.Zenon.UnlockSeen)
+
 	info, err := client.GetHtlcByID(ctx, htlcID)
 	if err != nil {
 		// "data non existent" is two opposite pieces of news wearing one error.
@@ -1496,7 +1503,9 @@ func (m *Manager) VerifyZenon(ctx context.Context, id, htlcID string) (*Swap, *z
 				if secret, ferr := client.FindPreimage(ctx, sw.Zenon.PeerAddress, sw.SecretHash,
 					preimageSearchPages, preimageSearchPageSize); ferr == nil {
 					sw.Secret = secret
-					sw.Zenon.HtlcID = htlcID
+					if !hasEstablished || sameID {
+						sw.Zenon.HtlcID = htlcID
+					}
 					sw.Zenon.UnlockSeen = true
 					sw.log("Zenon HTLC %s is gone from the contract because it was unlocked; the "+
 						"preimage was read out of that transaction and checked against this "+
@@ -1517,6 +1526,24 @@ func (m *Manager) VerifyZenon(ctx context.Context, id, htlcID string) (*Swap, *z
 
 	verr := client.Verify(info, want)
 
+	// Never let a failing candidate overwrite a different HTLC id that already
+	// passed verification (or was unlocked). Without this, a peer sending a
+	// decoy HTLC id over the session after the real one verified could redirect
+	// a participant's public-preimage unlock onto the decoy and strand the real
+	// ZNN.
+	if verr != nil && hasEstablished && !sameID {
+		msg := fmt.Sprintf("refused to replace Zenon HTLC %s with failing candidate %s: %v",
+			existingID, htlcID, verr)
+		if !loggedOnce(sw, msg) {
+			sw.log("%s", msg)
+			if serr := m.Store.Save(sw); serr != nil {
+				return nil, nil, serr
+			}
+		}
+		return sw, info, fmt.Errorf("kept existing Zenon HTLC %s; candidate %s failed verification: %w",
+			existingID, htlcID, verr)
+	}
+
 	// Whether this answer is news, decided BEFORE the record is updated with it.
 	// A leg awaiting a verdict is re-read on a timer and one arriving over a
 	// session is verified on every delivery, so without this a swap accumulates a
@@ -1526,7 +1553,7 @@ func (m *Manager) VerifyZenon(ctx context.Context, id, htlcID string) (*Swap, *z
 	// refusal that keeps its pending flag (below) is re-read every minute, and
 	// reading "FAILED verification" as news each time would write the same line
 	// into the log until the node came back.
-	repeat := sw.Zenon.HtlcID == htlcID &&
+	repeat := sameID &&
 		sw.Zenon.Verified == (verr == nil) &&
 		(verr == nil || sw.Zenon.VerifyError == verr.Error())
 
@@ -1560,6 +1587,7 @@ func (m *Manager) VerifyZenon(ctx context.Context, id, htlcID string) (*Swap, *z
 		}
 	} else {
 		sw.Zenon.Verified = true
+		sw.Zenon.VerifiedHtlcID = htlcID
 		sw.Zenon.VerifyError = ""
 		if !repeat {
 			sw.log("Zenon HTLC %s verified: hashlock, parties, amount and expiry all match (it is the %s leg)",
@@ -1650,6 +1678,14 @@ func (m *Manager) FindZenonHtlc(ctx context.Context, id string) (*Swap, *znn.Htl
 	return nil, nil, fmt.Errorf("found %d HTLC%s locked to this swap's hash from %s, and none of "+
 		"them matches the agreed terms -- %s",
 		len(candidates), plural(len(candidates)), creator, strings.Join(rejected, "; "))
+}
+
+// sameHtlcID compares two Zenon HTLC ids case-insensitively after trimming
+// whitespace and any optional "0x" prefix.
+func sameHtlcID(a, b string) bool {
+	na := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(a), "0x"), "0X")
+	nb := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(b), "0x"), "0X")
+	return na != "" && strings.EqualFold(na, nb)
 }
 
 // plural is the "s" on a count, so a message can name one candidate or five
