@@ -81,10 +81,44 @@ export function until(iso: string | undefined): string {
  *  are one term, and anything comparing two tokens has to know that. */
 export const ZNN_ZTS = 'zts1znnxxxxxxxxxxxxx9z4ulx'
 
-/** A token standard as something a person can read. ZNN is spelled out because
- *  it is what almost every swap trades; anything else keeps its zts so nobody
- *  is told a friendly name for a token they have not verified. */
+/** Whether a token standard denotes ZNN (blank defaults to ZNN everywhere). */
+export function isZnnToken(std: string | undefined): boolean {
+  const s = (std ?? '').trim().toLowerCase()
+  return !s || s === ZNN_ZTS
+}
+
+/** A token standard as a compact inline label. ZNN is spelled out; anything
+ *  else keeps a shortened zts prefix/suffix so nobody is told a friendly name
+ *  for an unverified token. Use `tokenFullName` wherever a non-ZNN token is a
+ *  term of a trade so a lookalike prefix cannot spoof another token. */
 export function tokenName(std: string | undefined): string {
-  if (!std || std === ZNN_ZTS) return 'ZNN'
-  return `${std.slice(0, 9)}…${std.slice(-4)}`
+  if (isZnnToken(std)) return 'ZNN'
+  const s = (std ?? '').trim()
+  return s.length > 15 ? `${s.slice(0, 9)}…${s.slice(-4)}` : s
+}
+
+/** The full, un-shortened token label: 'ZNN' for ZNN, or the full ZTS string
+ *  verbatim for any custom token. */
+export function tokenFullName(std: string | undefined): string {
+  if (isZnnToken(std)) return 'ZNN'
+  return (std ?? '').trim()
+}
+
+/** Normalise a Zenon decimal amount for display, stripping whitespace (including
+ *  non-breaking spaces that could push a token label out of view) and redundant
+ *  leading/trailing zeroes without changing its numeric value. */
+export function formatZenonAmt(raw: string | undefined): string {
+  const s = (raw ?? '').replace(
+    /[\s\u00a0\u2000-\u200f\u2028-\u202f\u205f-\u206f\u3000\ufeff]/g,
+    '',
+  )
+  if (!s) return '—'
+  if (/^\d+(?:\.\d+)?$/.test(s)) {
+    const [whole = '0', frac = ''] = s.split('.')
+    const normWhole = whole.replace(/^0+/, '') || '0'
+    const normFrac = frac.replace(/0+$/, '')
+    return normFrac ? `${normWhole}.${normFrac}` : normWhole
+  }
+  const n = Number(s)
+  return Number.isFinite(n) && n > 0 ? String(n) : s
 }

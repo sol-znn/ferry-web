@@ -1,3 +1,4 @@
+import {isZnnToken} from './format.ts'
 import type {BoardPost, Leg, Listing, ProofScheme} from '@/types'
 
 /**
@@ -30,31 +31,37 @@ export function takerLeg(post: BoardPost): Leg {
 }
 
 /**
- * The rate, in ZNN per BTC.
+ * The rate, in ZNN per BTC — defined ONLY for genuine ZNN posts.
  *
- * Derived rather than carried. A rate in the post would be a third number that
- * could disagree with the two it is computed from, and the two are what the
- * trade is actually in — so this is the only place it exists, and it is never
- * sent anywhere.
- *
- * NaN for a post whose amounts cannot be divided, which the callers show as an
- * em dash rather than as a number. A post like that would already have been
- * refused by Go's validation; this is what stops one slipping through as
- * `Infinity` and sorting to the top.
+ * Returns NaN for any non-ZNN ZTS token (as well as invalid amounts) so a post
+ * denominated in a custom/worthless token can never rank or read as a ZNN/BTC
+ * offer.
  */
 export function rate(post: BoardPost): number {
-  const znn = Number(post.zenonAmt)
-  const btc = post.amountSats / 1e8
-  if (!Number.isFinite(znn) || !Number.isFinite(btc) || btc <= 0 || znn <= 0) return NaN
-  return znn / btc
+  if (!isZnnToken(post.zenonToken)) return NaN
+  return tokenRate(post)
 }
 
-/** The same rate the other way up: satoshis per ZNN, which is the number small
- *  trades are easier to think in. */
+/** Token units per BTC regardless of token standard, for labelling non-ZNN
+ *  offers explicitly in their own token units (never ZNN/BTC). */
+export function tokenRate(post: BoardPost): number {
+  const amt = Number(post.zenonAmt)
+  const btc = post.amountSats / 1e8
+  if (!Number.isFinite(amt) || !Number.isFinite(btc) || btc <= 0 || amt <= 0) return NaN
+  return amt / btc
+}
+
+/** Satoshis per ZNN — defined ONLY for genuine ZNN posts (NaN for non-ZNN). */
 export function satsPerZnn(post: BoardPost): number {
-  const znn = Number(post.zenonAmt)
-  if (!Number.isFinite(znn) || znn <= 0) return NaN
-  return post.amountSats / znn
+  if (!isZnnToken(post.zenonToken)) return NaN
+  return satsPerToken(post)
+}
+
+/** Satoshis per unit of the post's own token, for non-ZNN display. */
+export function satsPerToken(post: BoardPost): number {
+  const amt = Number(post.zenonAmt)
+  if (!Number.isFinite(amt) || amt <= 0) return NaN
+  return post.amountSats / amt
 }
 
 /** A rate as a string, at a precision that does not imply more than it knows. */
@@ -166,11 +173,16 @@ function sizeOverlaps(post: BoardPost, min: number, max: number): boolean {
 export function applyFilters(listings: Listing[], f: BoardFilters): Listing[] {
   const needle = f.search.trim().toLowerCase()
   return listings.filter((l) => {
-    if (f.direction !== 'any' && directionFor(l.post) !== f.direction) return false
+    if (f.direction !== 'any') {
+      // 'buy-znn' and 'sell-znn' are ZNN-specific filters; custom ZTS tokens
+      // must not appear under "buy ZNN" / "sell ZNN" results.
+      if (!isZnnToken(l.post.zenonToken)) return false
+      if (directionFor(l.post) !== f.direction) return false
+    }
     if (!sizeOverlaps(l.post, f.minSats, f.maxSats)) return false
     if (f.verifiedOnly && !(l.verified?.length ?? 0)) return false
     if (needle) {
-      const hay = `${l.post.note ?? ''} ${l.author} ${l.post.btcAddr ?? ''} ${l.post.znnAddr ?? ''}`
+      const hay = `${l.post.note ?? ''} ${l.author} ${l.post.btcAddr ?? ''} ${l.post.znnAddr ?? ''} ${l.post.zenonToken ?? ''}`
       if (!hay.toLowerCase().includes(needle)) return false
     }
     return true
@@ -198,8 +210,9 @@ export function sortListings(listings: Listing[], f: BoardFilters): Listing[] {
       out.sort((a, b) => {
         const ra = rate(a.post)
         const rb = rate(b.post)
-        // A post whose rate cannot be computed sorts last either way rather
-        // than winning by being NaN.
+        // A post whose ZNN rate cannot be computed (including any non-ZNN ZTS
+        // token) always sorts after ZNN offers rather than winning by being NaN.
+        if (!Number.isFinite(ra) && !Number.isFinite(rb)) return b.post.createdAt - a.post.createdAt
         if (!Number.isFinite(ra)) return 1
         if (!Number.isFinite(rb)) return -1
         return (ra - rb) * better

@@ -13,8 +13,16 @@ import {
 } from 'nom-ui'
 import InfoTip from './InfoTip.vue'
 import Note from './Note.vue'
-import {bandLabel, directionFor, fitsBand, formatRate, rate, shortKey} from '@/core/board'
-import {btc, tokenName} from '@/core/format'
+import {
+  bandLabel,
+  directionFor,
+  fitsBand,
+  formatRate,
+  rate,
+  shortKey,
+  tokenRate,
+} from '@/core/board'
+import {btc, formatZenonAmt, isZnnToken, tokenFullName, tokenName} from '@/core/format'
 import type {Listing} from '@/types'
 
 // Taking an offer.
@@ -42,6 +50,8 @@ const note = ref('')
 
 const post = computed(() => props.listing?.post ?? null)
 const banded = computed(() => Boolean(post.value?.minSats || post.value?.maxSats))
+const isZnn = computed(() => isZnnToken(post.value?.zenonToken))
+const assetLabel = computed(() => tokenName(post.value?.zenonToken))
 
 // A banded post is the only case where a taker names a size. For a fixed-amount
 // post the field would be a box with exactly one right answer in it.
@@ -76,10 +86,10 @@ const problem = computed(() => {
  *  reading it wrong is the mistake worth spending a paragraph to prevent. */
 const sides = computed(() => {
   if (!post.value) return null
-  const znn = `${post.value.zenonAmt} ${tokenName(post.value.zenonToken)}`
+  const tokenSide = `${formatZenonAmt(post.value.zenonAmt)} ${tokenFullName(post.value.zenonToken)}`
   return directionFor(post.value) === 'buy-znn'
-    ? {pay: btc(sats.value || post.value.amountSats), get: znn}
-    : {pay: znn, get: btc(sats.value || post.value.amountSats)}
+    ? {pay: btc(sats.value || post.value.amountSats), get: tokenSide}
+    : {pay: tokenSide, get: btc(sats.value || post.value.amountSats)}
 })
 </script>
 
@@ -96,18 +106,32 @@ const sides = computed(() => {
       </DialogHeader>
 
       <div v-if="post && sides" class="grid gap-4">
+        <div
+          v-if="!isZnn"
+          class="grid gap-1 rounded-md border border-warning/50 bg-warning/10 p-3 text-xs text-warning"
+        >
+          <p class="font-semibold">Not ZNN — this offer trades a custom Zenon token</p>
+          <p class="text-foreground">
+            Verify the full token standard before taking:
+            <code class="font-mono break-all">{{ post.zenonToken }}</code>
+          </p>
+        </div>
+
         <div class="grid gap-2 rounded-md border border-border bg-muted/30 p-3 text-sm">
           <div class="flex justify-between gap-4">
             <span class="text-muted-foreground">you pay</span>
-            <span class="font-mono">{{ sides.pay }}</span>
+            <span class="font-mono break-all text-right">{{ sides.pay }}</span>
           </div>
           <div class="flex justify-between gap-4">
             <span class="text-muted-foreground">you receive</span>
-            <span class="font-mono">{{ sides.get }}</span>
+            <span class="font-mono break-all text-right">{{ sides.get }}</span>
           </div>
           <div class="flex justify-between gap-4 border-t border-border/60 pt-2">
             <span class="text-muted-foreground">rate</span>
-            <span class="font-mono">{{ formatRate(rate(post)) }} ZNN/BTC</span>
+            <span v-if="isZnn" class="font-mono">{{ formatRate(rate(post)) }} ZNN/BTC</span>
+            <span v-else class="font-mono">
+              {{ formatRate(tokenRate(post)) }} {{ assetLabel }}/BTC
+            </span>
           </div>
         </div>
 

@@ -99,6 +99,11 @@ type Swap struct {
 	// sent but has not yet seen come back off the chain. It is what closes the
 	// window in which the card would otherwise still be offering to send one.
 	FundingBroadcast *FundingBroadcast `json:"fundingBroadcast,omitempty"`
+	// FundingIntentAt records that this browser handed the contract address to
+	// a Bitcoin wallet prompt to pay it. Once set, ContractCommitted refuses
+	// any replacement of the contract or counterparty pubkey hash so a peer
+	// cannot swap the contract out while the user is approving the payment.
+	FundingIntentAt *time.Time `json:"fundingIntentAt,omitempty"`
 
 	Zenon ZenonLeg `json:"zenon"`
 
@@ -553,6 +558,8 @@ func (s *Swap) ContractCommitted() (bool, string) {
 		return true, "funding has been seen at its address"
 	case s.FundingBroadcast != nil:
 		return true, "a payment to its address has been sent from this browser"
+	case s.FundingIntentAt != nil:
+		return true, "a funding prompt for its address was opened in your wallet"
 	case s.RefundTx != nil:
 		return true, "a refund of it has been pre-signed"
 	case strings.TrimSpace(s.Zenon.HtlcID) != "":

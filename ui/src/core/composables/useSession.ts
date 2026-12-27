@@ -306,7 +306,14 @@ async function announce() {
   const {body: settings} = useSettings()
   let chain
   try {
-    chain = (await api.chainId(settings.value)).mine
+    const raw = (await api.chainId(settings.value)).mine
+    // Never leak local error strings (which include custom node URLs,
+    // hostnames, or ports) to the counterparty over a session.
+    chain = {
+      ...raw,
+      ...(raw.btcError ? {btcError: 'unavailable'} : {}),
+      ...(raw.znnError ? {znnError: 'unavailable'} : {}),
+    }
   } catch {
     // A browser with no reachable node can still run a session; it simply
     // cannot prove which chain it is on, and the other side is told that.
@@ -337,6 +344,10 @@ function leave() {
   const p = pool.value
   room.value = null
   pool.value = null
+  swapId.value = ''
+  ourRole.value = ''
+  pendingOffer.value = ''
+  peerAddresses.value = null
   relays.value = []
   peers.value = []
   published.value = {}
@@ -630,8 +641,8 @@ async function receive(ev: NostrEvent, acceptEvent: AcceptEvent) {
       // ordinary path.
       //
       // So this is a head start on the one field the other side cannot fill in
-      // for you, and it is overwritten by the signed offer exactly as the
-      // board's own `pendingTrade` is.
+      // for you, and it is overwritten by their offer once decoded and checked
+      // against the board terms.
       peerAddresses.value = {
         btc: (msg.btcAddr ?? '').trim(),
         znn: (msg.zenonAddr ?? '').trim(),
@@ -640,7 +651,7 @@ async function receive(ev: NostrEvent, acceptEvent: AcceptEvent) {
       break
     case 'pkh':
       await applyValue(`their pubkey hash ${short(msg.pkhHex)}`, () =>
-        api.counterparty(swapId.value, msg.pkhHex ?? ''),
+        api.counterparty(swapId.value, msg.pkhHex ?? '', {fromPeer: true}),
       )
       break
     case 'contract':
