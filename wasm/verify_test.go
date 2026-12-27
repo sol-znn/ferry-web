@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -471,18 +472,19 @@ func TestIncomingHtlcNeedsARecipientAndAnAmount(t *testing.T) {
 		t.Error("verified flag not set")
 	}
 
-	// With the amount blank, or zero, the same HTLC is refused for that.
+	// With the amount blank, or zero, an HTLC is refused for that.
 	for i, amount := range []string{"", "0", "0.00"} {
+		m2 := &Manager{Store: NewStore(NewMemStorage()), Znn: m.Znn, Network: m.Network}
 		noAmount := &Swap{
 			ID: fmt.Sprintf("abcdef012345671%d", i), Network: "regtest", Role: RoleInitiator, Leg: LegSend,
 			State: StateFunded, SecretHash: hash, AmountSats: 400_000,
 			LockTime: time.Now().Add(48 * time.Hour).Unix(),
 			Zenon:    ZenonLeg{SelfAddress: f03Mine, PeerAddress: f03Attacker, AmountDisplay: amount},
 		}
-		if err := m.Store.Save(noAmount); err != nil {
+		if err := m2.Store.Save(noAmount); err != nil {
 			t.Fatalf("Save: %v", err)
 		}
-		got, _, err = m.VerifyZenon(t.Context(), noAmount.ID, f03HtlcID)
+		got, _, err = m2.VerifyZenon(t.Context(), noAmount.ID, f03HtlcID)
 		if err == nil || !strings.Contains(err.Error(), "Zenon amount") {
 			t.Errorf("amount %q: an HTLC verified anyway: %v", amount, err)
 		}
@@ -761,5 +763,712 @@ func TestOfferZenonFieldsAreValidatedAtDecode(t *testing.T) {
 		if _, err := DecodeOffer(enc); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+// Reusing a secret hash across two swaps lets a malicious initiator create one
+// Zenon HTLC and have it verify on both swaps, collecting two Bitcoin payments
+// for one single-use Zenon lock. Create must refuse duplicate hashes (including
+// against archived swaps), and VerifyZenon / FindZenonHtlc must refuse an HTLC
+// id already claimed by another swap (while an unrelated failed verification on
+// another swap must not block the real owner).
+func TestSecretHashAndHtlcIDAreSingleUseAcrossSwaps(t *testing.T) {
+	_, hash, _ := NewSecret()
+	hashHex := hex.EncodeToString(hash)
+	const htlcID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	now := time.Now().Unix()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+			Params []any  `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		reply := func(res any) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": res})
+		}
+		switch req.Method {
+		case "embedded.htlc.getById":
+			reply(&znn.HtlcInfo{
+				ID:             htlcID,
+				TimeLocked:     f03Attacker,
+				HashLocked:     f03Mine,
+				TokenStandard:  znn.ZnnTokenStandard,
+				Amount:         "1000000000",
+				ExpirationTime: now + int64((72*time.Hour)/time.Second),
+				HashType:       znn.HashTypeSHA256,
+				KeyMaxSize:     32,
+				HashLock:       base64.StdEncoding.EncodeToString(hash),
+			})
+		case "ledger.getFrontierMomentum":
+			reply(&znn.Momentum{Height: 100, Timestamp: now, ChainIdentifier: 1})
+		case "embedded.token.getByZts":
+			reply(&znn.Token{
+				Name: "Zenon", Symbol: "ZNN",
+				TokenStandard: znn.ZnnTokenStandard, Decimals: 8,
+			})
+		default:
+			reply(nil)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	m := newManager(t, &stubBackend{feeRate: 2})
+	m.Znn = znn.New(srv.URL)
+
+	// First participant swap with hash succeeds.
+	swA, err := m.Create(CreateParams{
+		Role: RoleParticipant, Leg: LegSend, AmountSats: 100_000,
+		DestAddr: regtestDest, SecretHashHex: hashHex,
+		ZenonSelfAddress: f03Mine, ZenonPeerAddress: f03Attacker, ZenonAmount: "10",
+	})
+	if err != nil {
+		t.Fatalf("Create A: %v", err)
+	}
+
+	// A second swap reusing the same secret hash must be refused.
+	if _, err := m.Create(CreateParams{
+		Role: RoleParticipant, Leg: LegSend, AmountSats: 100_000,
+		DestAddr: regtestDest, SecretHashHex: hashHex,
+		ZenonSelfAddress: f03Mine, ZenonPeerAddress: f03Attacker, ZenonAmount: "10",
+	}); err == nil {
+		t.Fatal("Create accepted a second swap reusing the same secret hash")
+	}
+
+	// Archiving A must still prevent secret hash reuse.
+	if _, err := m.Archive(swA.ID, true); err != nil {
+		t.Fatalf("Archive A: %v", err)
+	}
+	if _, err := m.Create(CreateParams{
+		Role: RoleParticipant, Leg: LegSend, AmountSats: 100_000,
+		DestAddr: regtestDest, SecretHashHex: hashHex,
+		ZenonSelfAddress: f03Mine, ZenonPeerAddress: f03Attacker, ZenonAmount: "10",
+	}); err == nil {
+		t.Fatal("Create accepted a duplicate secret hash after the first swap was archived")
+	}
+
+	// An unrelated swap whose verification of htlcID FAILED (wrong hashlock)
+	// must NOT block swA from verifying its own real htlcID.
+	_, otherHash, _ := NewSecret()
+	swOther, err := m.Create(CreateParams{
+		Role: RoleParticipant, Leg: LegSend, AmountSats: 100_000,
+		DestAddr: regtestDest, SecretHashHex: hex.EncodeToString(otherHash),
+		ZenonSelfAddress: f03Mine, ZenonPeerAddress: f03Attacker, ZenonAmount: "10",
+	})
+	if err != nil {
+		t.Fatalf("Create other: %v", err)
+	}
+	if _, _, verr := m.VerifyZenon(t.Context(), swOther.ID, htlcID); verr == nil {
+		t.Fatal("unrelated swap verified against wrong hashlock")
+	}
+
+	// Now swA verifies htlcID cleanly.
+	if _, _, err := m.VerifyZenon(t.Context(), swA.ID, htlcID); err != nil {
+		t.Fatalf("VerifyZenon A failed after unrelated swap's failed attempt: %v", err)
+	}
+
+	// Seed a legacy/imported second swap sharing hash (as if from an older
+	// release) and prove VerifyZenon refuses to verify the already-claimed id.
+	keyB, _ := NewSwapKey()
+	swB := &Swap{
+		ID: "bbbbbbbbbbbbbbbb", CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+		Network: "regtest", Role: RoleParticipant, Leg: LegSend, State: StateDraft,
+		Key: keyB, SecretHash: hash, AmountSats: 100_000, DestAddr: regtestDest,
+		Zenon: ZenonLeg{
+			SelfAddress: f03Mine, PeerAddress: f03Attacker,
+			TokenStandard: znn.ZnnTokenStandard, AmountDisplay: "10",
+			HashType: znn.HashTypeSHA256, KeyMaxSize: SecretSize,
+		},
+	}
+	if err := m.Store.Save(swB); err != nil {
+		t.Fatalf("Save legacy B: %v", err)
+	}
+	if _, _, err := m.VerifyZenon(t.Context(), swB.ID, htlcID); err == nil {
+		t.Fatal("VerifyZenon allowed a second swap to verify an already-claimed HTLC id")
+	}
+	reloadedB, _ := m.Store.Load(swB.ID)
+	if reloadedB.Zenon.Verified {
+		t.Fatal("swap B became Verified despite HTLC id already claimed by swap A")
+	}
+
+	// Importing a backup containing a duplicate Verified verdict for htlcID
+	// still imports the swap (preserving its key) but withdraws Verified.
+	keyC, _ := NewSwapKey()
+	swC := &Swap{
+		ID: "cccccccccccccccc", CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+		Network: "regtest", Role: RoleParticipant, Leg: LegSend, State: StateDraft,
+		Key: keyC, SecretHash: hash, AmountSats: 100_000, DestAddr: regtestDest,
+		Zenon: ZenonLeg{
+			HtlcID: htlcID, Verified: true,
+			SelfAddress: f03Mine, PeerAddress: f03Attacker,
+			TokenStandard: znn.ZnnTokenStandard, AmountDisplay: "10",
+			HashType: znn.HashTypeSHA256, KeyMaxSize: SecretSize,
+		},
+	}
+	backup, _ := json.Marshal(map[string]any{"swaps": []*Swap{swC}})
+	added, _, rejected, err := m.Store.Import(backup)
+	if err != nil || added != 1 || rejected != 0 {
+		t.Fatalf("Import C: added=%d rejected=%d err=%v", added, rejected, err)
+	}
+	gotC, err := m.Store.Load(swC.ID)
+	if err != nil {
+		t.Fatalf("Load C: %v", err)
+	}
+	if gotC.Zenon.Verified {
+		t.Fatal("Import preserved duplicate Verified verdict for an already-claimed HTLC id")
+	}
+
+	// 0x-prefixed HTLC id must also be recognised as already claimed by swA.
+	if _, _, err := m.VerifyZenon(t.Context(), swB.ID, "0x"+strings.ToUpper(htlcID)); err == nil {
+		t.Fatal("VerifyZenon allowed 0x-prefixed duplicate of an already-claimed HTLC id")
+	}
+}
+
+// Covers all review findings on HTLC id claims:
+//  1. Pre-upgrade duplicate Verified verdicts in localStorage: Load/List keep
+//     only the funded/higher-priority swap's verdict and withdraw the duplicate.
+//  2. Hostile peer sending a failing HTLC id to a receive-leg swap does not
+//     claim that id or block the legitimate owner or handleWalletSent.
+//  3. A failing HTLC id sent to a verified swap cannot overwrite HtlcID to
+//     release its claim.
+//  4. Exporting newest-first and re-importing prefers the funded older swap
+//     over an unfunded newer duplicate (and also withdraws VerifyPending).
+//  5. FindZenonHtlc skips an HTLC id already claimed by another swap.
+func TestHtlcClaimPriorityProtectionAndFindSkip(t *testing.T) {
+	_, hash, _ := NewSecret()
+	_, otherHash, _ := NewSecret()
+	const (
+		htlcX = "1111111111111111111111111111111111111111111111111111111111111111"
+		htlcY = "2222222222222222222222222222222222222222222222222222222222222222"
+	)
+	now := time.Now().Unix()
+	createPayload := append([]byte{0x1a, 0x2b, 0x3c, 0x4d}, append(make([]byte, 96), hash...)...)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+			Params []any  `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		reply := func(res any) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": res})
+		}
+		switch req.Method {
+		case "embedded.htlc.getById":
+			id, _ := req.Params[0].(string)
+			hl := hash
+			if strings.EqualFold(id, htlcY) {
+				hl = otherHash
+			}
+			reply(&znn.HtlcInfo{
+				ID: id, TimeLocked: f03Attacker, HashLocked: f03Mine,
+				TokenStandard: znn.ZnnTokenStandard, Amount: "1000000000",
+				ExpirationTime: now + int64((72*time.Hour)/time.Second),
+				HashType:       znn.HashTypeSHA256, KeyMaxSize: 32,
+				HashLock: base64.StdEncoding.EncodeToString(hl),
+			})
+		case "ledger.getFrontierMomentum":
+			reply(&znn.Momentum{Height: 100, Timestamp: now, ChainIdentifier: 1})
+		case "embedded.token.getByZts":
+			reply(&znn.Token{Name: "Zenon", Symbol: "ZNN", TokenStandard: znn.ZnnTokenStandard, Decimals: 8})
+		case "ledger.getAccountBlocksByPage":
+			reply(map[string]any{
+				"count": 1, "more": false,
+				"list": []*znn.AccountBlock{{
+					Hash: htlcX, Address: f03Attacker, ToAddress: znn.HtlcContractAddress,
+					Data: base64.StdEncoding.EncodeToString(createPayload),
+				}},
+			})
+		default:
+			reply(nil)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	m := newManager(t, &stubBackend{feeRate: 2})
+	m.Znn = znn.New(srv.URL)
+
+	// 1 & 4: Pre-upgrade store with older funded swap A and newer unfunded swap B
+	// both persisted as Verified on htlcX. Load, List, and Export->Import must
+	// all keep A verified and withdraw B's verdict.
+	keyA, _ := NewSwapKey()
+	keyB, _ := NewSwapKey()
+	tOld := time.Now().UTC().Add(-2 * time.Hour)
+	tNew := time.Now().UTC().Add(-1 * time.Hour)
+	swA := &Swap{
+		ID: "aaaaaaaaaaaaaaaa", CreatedAt: tOld, UpdatedAt: tOld,
+		Network: "regtest", Role: RoleParticipant, Leg: LegSend, State: StateFunded,
+		Key: keyA, SecretHash: hash, AmountSats: 100_000, DestAddr: regtestDest,
+		Funding: &FundingOutput{TxID: strings.Repeat("aa", 32), Vout: 0, Value: 100_000},
+		Zenon: ZenonLeg{
+			HtlcID: htlcX, Verified: true, SelfAddress: f03Mine, PeerAddress: f03Attacker,
+			TokenStandard: znn.ZnnTokenStandard, AmountDisplay: "10", HashType: 1, KeyMaxSize: 32,
+		},
+	}
+	swB := &Swap{
+		ID: "bbbbbbbbbbbbbbbb", CreatedAt: tNew, UpdatedAt: tNew,
+		Network: "regtest", Role: RoleParticipant, Leg: LegSend, State: StateAwaitingFunding,
+		Key: keyB, SecretHash: hash, AmountSats: 100_000, DestAddr: regtestDest,
+		Zenon: ZenonLeg{
+			HtlcID: htlcX, Verified: true, VerifyPending: true, SelfAddress: f03Mine, PeerAddress: f03Attacker,
+			TokenStandard: znn.ZnnTokenStandard, AmountDisplay: "10", HashType: 1, KeyMaxSize: 32,
+		},
+	}
+	if err := m.Store.Save(swA); err != nil {
+		t.Fatalf("Save A: %v", err)
+	}
+	if err := m.Store.Save(swB); err != nil {
+		t.Fatalf("Save B: %v", err)
+	}
+	loadedA, _ := m.Store.Load(swA.ID)
+	loadedB, _ := m.Store.Load(swB.ID)
+	if !loadedA.Zenon.Verified {
+		t.Fatal("older funded swap A lost its Verified verdict on Load")
+	}
+	if loadedB.Zenon.Verified || loadedB.Zenon.VerifyPending {
+		t.Fatal("newer unfunded duplicate swap B kept Verified/VerifyPending on Load")
+	}
+
+	// Export (newest-first!) -> Import into fresh store must keep A verified and withdraw B.
+	rawBackup, err := m.Store.Export()
+	if err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+	freshStore := NewStore(NewMemStorage())
+	if added, _, rejected, err := freshStore.Import(rawBackup); err != nil || added != 2 || rejected != 0 {
+		t.Fatalf("Import: added=%d rejected=%d err=%v", added, rejected, err)
+	}
+	impA, _ := freshStore.Load(swA.ID)
+	impB, _ := freshStore.Load(swB.ID)
+	if !impA.Zenon.Verified {
+		t.Fatal("funded swap A lost Verified after newest-first Export->Import")
+	}
+	if impB.Zenon.Verified || impB.Zenon.VerifyPending {
+		t.Fatal("unfunded duplicate swap B kept Verified/VerifyPending after Export->Import")
+	}
+
+	// 3: Sending a failing HTLC id (htlcY, wrong hashlock) to verified swap A
+	// must NOT overwrite A's HtlcID or release A's claim on htlcX.
+	if _, _, verr := m.VerifyZenon(t.Context(), swA.ID, htlcY); verr == nil {
+		t.Fatal("VerifyZenon accepted wrong-hashlock htlcY on swap A")
+	}
+	afterA, _ := m.Store.Load(swA.ID)
+	if !afterA.Zenon.Verified || afterA.Zenon.HtlcID != htlcX {
+		t.Fatalf("failing htlcY overwrote verified swap A: htlc=%q verified=%v",
+			afterA.Zenon.HtlcID, afterA.Zenon.Verified)
+	}
+	// Because A kept its claim on htlcX, B still cannot verify or find htlcX.
+	if _, _, err := m.VerifyZenon(t.Context(), swB.ID, htlcX); err == nil {
+		t.Fatal("swap B verified htlcX after failing htlcY was sent to A")
+	}
+	if _, _, err := m.FindZenonHtlc(t.Context(), swB.ID); err == nil || !strings.Contains(err.Error(), "already recorded on swap") {
+		t.Fatalf("FindZenonHtlc did not skip already-claimed htlcX: %v", err)
+	}
+
+	// 2: A failed verification on a receive-leg swap must NOT claim the id or
+	// block another swap from verifying or walletSent from recording it.
+	m2 := newManager(t, &stubBackend{feeRate: 2})
+	m2.Znn = m.Znn
+	recvOther, err := m2.Create(CreateParams{
+		Role: RoleParticipant, Leg: LegReceive, AmountSats: 100_000,
+		DestAddr: regtestDest, SecretHashHex: hex.EncodeToString(otherHash),
+		ZenonSelfAddress: f03Mine, ZenonPeerAddress: f03Attacker, ZenonAmount: "10",
+	})
+	if err != nil {
+		t.Fatalf("Create recvOther: %v", err)
+	}
+	if _, _, verr := m2.VerifyZenon(t.Context(), recvOther.ID, htlcX); verr == nil {
+		t.Fatal("recvOther verified wrong-hashlock htlcX")
+	}
+	afterRecvOther, _ := m2.Store.Load(recvOther.ID)
+	if afterRecvOther.Zenon.HtlcID != "" {
+		t.Fatalf("wrong-hashlock htlcX was stored on recvOther: %q", afterRecvOther.Zenon.HtlcID)
+	}
+	legit, err := m2.Create(CreateParams{
+		Role: RoleParticipant, Leg: LegSend, AmountSats: 100_000,
+		DestAddr: regtestDest, SecretHashHex: hex.EncodeToString(hash),
+		ZenonSelfAddress: f03Mine, ZenonPeerAddress: f03Attacker, ZenonAmount: "10",
+	})
+	if err != nil {
+		t.Fatalf("Create legit: %v", err)
+	}
+	if _, _, err := m2.VerifyZenon(t.Context(), legit.ID, "0x"+strings.ToUpper(htlcX)); err != nil {
+		t.Fatalf("failed verification on receive-leg swap blocked legit VerifyZenon: %v", err)
+	}
+	// A 0x-prefixed duplicate of the same HTLC id must still be refused on a
+	// third swap.
+	_, thirdHash, _ := NewSecret()
+	third, err := m2.Create(CreateParams{
+		Role: RoleParticipant, Leg: LegSend, AmountSats: 100_000,
+		DestAddr: regtestDest, SecretHashHex: hex.EncodeToString(thirdHash),
+		ZenonSelfAddress: f03Mine, ZenonPeerAddress: f03Attacker, ZenonAmount: "10",
+	})
+	if err != nil {
+		t.Fatalf("Create third: %v", err)
+	}
+	if _, _, err := m2.VerifyZenon(t.Context(), third.ID, htlcX); err == nil {
+		t.Fatal("VerifyZenon allowed duplicate htlcX after 0x-prefixed claim")
+	}
+
+	// 4: Withdrawn pre-upgrade duplicate verdict is persisted so deleting the
+	// winner does NOT resurrect the loser's Verified flag.
+	if err := m.Store.Delete(swA.ID); err != nil {
+		t.Fatalf("Delete winner swA: %v", err)
+	}
+	afterDeleteB, err := m.Store.Load(swB.ID)
+	if err != nil {
+		t.Fatalf("Load loser swB after winner deleted: %v", err)
+	}
+	if afterDeleteB.Zenon.Verified || afterDeleteB.Zenon.VerifyPending {
+		t.Fatalf("withdrawn duplicate swB resurrected Verified=%v VerifyPending=%v after winner deleted",
+			afterDeleteB.Zenon.Verified, afterDeleteB.Zenon.VerifyPending)
+	}
+
+	// 5: A live funded swap must outrank a refunded swap claiming the same HTLC id.
+	mRank := newManager(t, &stubBackend{feeRate: 2})
+	t0 := time.Now().Add(-2 * time.Hour)
+	refundedSw := &Swap{
+		ID: "001122334455aa10", Network: "regtest", Role: RoleParticipant, Leg: LegSend,
+		State: StateRefunded, CreatedAt: t0, SecretHash: hash, AmountSats: 100_000,
+		Funding: &FundingOutput{TxID: strings.Repeat("77", 32), Vout: 0, Value: 100_000},
+		Zenon: ZenonLeg{
+			HtlcID: htlcX, Verified: true, SelfAddress: f03Mine, PeerAddress: f03Attacker, AmountDisplay: "10",
+		},
+	}
+	liveFundedSw := &Swap{
+		ID: "001122334455aa11", Network: "regtest", Role: RoleParticipant, Leg: LegSend,
+		State: StateFunded, CreatedAt: t0.Add(time.Minute), SecretHash: hash, AmountSats: 100_000,
+		Funding: &FundingOutput{TxID: strings.Repeat("88", 32), Vout: 0, Value: 100_000},
+		Zenon: ZenonLeg{
+			HtlcID: htlcX, Verified: true, SelfAddress: f03Mine, PeerAddress: f03Attacker, AmountDisplay: "10",
+		},
+	}
+	if err := mRank.Store.Save(refundedSw); err != nil {
+		t.Fatalf("Save refundedSw: %v", err)
+	}
+	if err := mRank.Store.Save(liveFundedSw); err != nil {
+		t.Fatalf("Save liveFundedSw: %v", err)
+	}
+	gotLive, _ := mRank.Store.Load(liveFundedSw.ID)
+	gotRef, _ := mRank.Store.Load(refundedSw.ID)
+	if !gotLive.Zenon.Verified {
+		t.Fatal("live funded swap lost Verified to a refunded swap")
+	}
+	if gotRef.Zenon.Verified {
+		t.Fatal("refunded swap kept Verified over a live funded swap")
+	}
+}
+
+// Exercises the remaining round-2 edge cases:
+//  1. fate.Existed preimage recovery must NEVER replace an existing HtlcID (so
+//     a peer cannot hijack an unrelated id via UnlockSeen), and when HtlcID is
+//     empty it adopts the id only if its create block carries sw.SecretHash.
+//  2. handleWalletSent records PublishedByWallet; a dead/never-landed wallet
+//     create on our own leg can be replaced by a verified znn-cli HTLC, whereas
+//     a live wallet-published HTLC cannot be replaced.
+//  3. A wrong-hashlock HTLC sent to a swap that already has an unclaimed HtlcID
+//     must not overwrite its observed expiry/amount fields.
+//  4. AuditContract refuses adopting a secret hash already used by another swap.
+//  5. Concurrent VerifyZenon calls on two swaps for one HTLC id let at most one win.
+func TestHtlcFateOverwriteWalletReplacementAndConcurrency(t *testing.T) {
+	secret1, hash1, _ := NewSecret()
+	_, hash2, _ := NewSecret()
+	const (
+		htlcX      = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+		htlcY      = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+		deadWallet = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+		ownCliHTLC = "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4"
+		raceHTLC   = "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5"
+	)
+	now := time.Now().Unix()
+	unlockPayload, err := znn.PackUnlock(bytes.Repeat([]byte{0xa1}, 32), secret1)
+	if err != nil {
+		t.Fatalf("PackUnlock: %v", err)
+	}
+	createData2 := append([]byte{0x1a, 0x2b, 0x3c, 0x4d}, append(make([]byte, 96), hash2...)...)
+
+	htlcYLive := false
+	deadWalletLive := false
+	var mu sync.Mutex
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any               `json:"id"`
+			Method string            `json:"method"`
+			Params []json.RawMessage `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		reply := func(res any) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": res})
+		}
+		notFound := func() {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"error": map[string]any{"code": -32000, "message": "data non existent"},
+			})
+		}
+		switch req.Method {
+		case "embedded.htlc.getById":
+			var id string
+			if len(req.Params) > 0 {
+				_ = json.Unmarshal(req.Params[0], &id)
+			}
+			mu.Lock()
+			yLive, dLive := htlcYLive, deadWalletLive
+			mu.Unlock()
+			switch id {
+			case htlcY:
+				if !yLive {
+					notFound()
+					return
+				}
+				reply(map[string]any{
+					"id": htlcY, "timeLocked": f03Attacker, "hashLocked": f03Mine,
+					"tokenStandard": znn.ZnnTokenStandard, "amount": "1000000000",
+					"expirationTime": now + 10*3600, "hashType": 1, "keyMaxSize": 32,
+					"hashLock": base64.StdEncoding.EncodeToString(hash2),
+				})
+			case deadWallet:
+				if !dLive {
+					notFound()
+					return
+				}
+				reply(map[string]any{
+					"id": deadWallet, "timeLocked": f03Mine, "hashLocked": f03Attacker,
+					"tokenStandard": znn.ZnnTokenStandard, "amount": "1000000000",
+					"expirationTime": now + 10*3600, "hashType": 1, "keyMaxSize": 32,
+					"hashLock": base64.StdEncoding.EncodeToString(hash1),
+				})
+			case ownCliHTLC:
+				reply(map[string]any{
+					"id": ownCliHTLC, "timeLocked": f03Mine, "hashLocked": f03Attacker,
+					"tokenStandard": znn.ZnnTokenStandard, "amount": "1000000000",
+					"expirationTime": now + 10*3600, "hashType": 1, "keyMaxSize": 32,
+					"hashLock": base64.StdEncoding.EncodeToString(hash1),
+				})
+			case raceHTLC:
+				reply(map[string]any{
+					"id": raceHTLC, "timeLocked": f03Attacker, "hashLocked": f03Mine,
+					"tokenStandard": znn.ZnnTokenStandard, "amount": "1000000000",
+					"expirationTime": now + 10*3600, "hashType": 1, "keyMaxSize": 32,
+					"hashLock": base64.StdEncoding.EncodeToString(hash1),
+				})
+			default:
+				notFound()
+			}
+		case "ledger.getAccountBlockByHash":
+			var h string
+			if len(req.Params) > 0 {
+				_ = json.Unmarshal(req.Params[0], &h)
+			}
+			if h == htlcY {
+				reply(&znn.AccountBlock{
+					Hash: htlcY, Address: f03Attacker, ToAddress: znn.HtlcContractAddress,
+					Data: base64.StdEncoding.EncodeToString(createData2),
+				})
+				return
+			}
+			reply(nil)
+		case "ledger.getAccountBlocksByPage":
+			var addr string
+			if len(req.Params) > 0 {
+				_ = json.Unmarshal(req.Params[0], &addr)
+			}
+			if addr == f03Attacker {
+				reply(map[string]any{
+					"count": 1, "more": false,
+					"list": []*znn.AccountBlock{{
+						Hash: strings.Repeat("f1", 32), Address: f03Attacker,
+						ToAddress: znn.HtlcContractAddress, BlockType: 2,
+						Data: base64.StdEncoding.EncodeToString(unlockPayload),
+					}},
+				})
+				return
+			}
+			reply(map[string]any{"count": 0, "more": false, "list": []*znn.AccountBlock{}})
+		case "ledger.getFrontierMomentum":
+			reply(map[string]any{"timestamp": now, "height": 100})
+		case "embedded.token.getByZts":
+			reply(map[string]any{"tokenStandard": znn.ZnnTokenStandard, "decimals": 8, "symbol": "ZNN"})
+		default:
+			reply(nil)
+		}
+	}))
+	t.Cleanup(node.Close)
+
+	m := newManager(t, &stubBackend{feeRate: 2})
+	m.Znn = znn.New(node.URL)
+
+	// 1. fate.Existed on S1 (already owning verified htlcX) when peer sends
+	// unconfirmed htlcY must save S1's recovered secret WITHOUT replacing
+	// S1.Zenon.HtlcID with htlcY or blocking S2 from verifying htlcY later.
+	s1, err := m.Create(CreateParams{
+		Role: RoleParticipant, Leg: LegReceive, AmountSats: 100_000,
+		DestAddr: regtestDest, SecretHashHex: hex.EncodeToString(hash1),
+		ZenonSelfAddress: f03Mine, ZenonPeerAddress: f03Attacker, ZenonAmount: "10",
+	})
+	if err != nil {
+		t.Fatalf("Create s1: %v", err)
+	}
+	s1.Zenon.HtlcID = htlcX
+	s1.Zenon.Verified = true
+	s1.Zenon.PublishedByWallet = true
+	if err := m.Store.Save(s1); err != nil {
+		t.Fatalf("Save s1: %v", err)
+	}
+	gotS1, _, _ := m.VerifyZenon(t.Context(), s1.ID, htlcY)
+	if gotS1 == nil || !bytes.Equal(gotS1.Secret, secret1) {
+		t.Fatalf("fate.Existed did not preserve recovered secret: got=%+v", gotS1)
+	}
+	if gotS1.Zenon.HtlcID != htlcX {
+		t.Fatalf("fate.Existed overwrote s1 HtlcID from %s to %s", htlcX, gotS1.Zenon.HtlcID)
+	}
+	mu.Lock()
+	htlcYLive = true
+	mu.Unlock()
+	s2, err := m.Create(CreateParams{
+		Role: RoleParticipant, Leg: LegSend, AmountSats: 100_000,
+		DestAddr: regtestDest, SecretHashHex: hex.EncodeToString(hash2),
+		ZenonSelfAddress: f03Mine, ZenonPeerAddress: f03Attacker, ZenonAmount: "10",
+	})
+	if err != nil {
+		t.Fatalf("Create s2: %v", err)
+	}
+	if _, _, err := m.VerifyZenon(t.Context(), s2.ID, htlcY); err != nil {
+		t.Fatalf("s1's fate.Existed blocked s2 from verifying htlcY: %v", err)
+	}
+
+	// 2. handleWalletSent records PublishedByWallet; a dead/unlanded wallet
+	// create on our own leg can be replaced by verified ownCliHTLC, whereas a
+	// live wallet-published HTLC cannot be replaced.
+	a := &API{Store: NewStore(NewMemStorage())}
+	swOwn := &Swap{
+		ID: "001122334455cc01", Network: "regtest", Role: RoleParticipant, Leg: LegReceive,
+		State: StateFunded, SecretHash: hash1, AmountSats: 100_000,
+		Zenon: ZenonLeg{SelfAddress: f03Mine, PeerAddress: f03Attacker, AmountDisplay: "10", TokenStandard: znn.ZnnTokenStandard},
+	}
+	if err := a.Store.Save(swOwn); err != nil {
+		t.Fatalf("Save swOwn: %v", err)
+	}
+	sentBody, _ := json.Marshal(map[string]any{
+		"id": swOwn.ID, "action": "create", "hash": deadWallet,
+		"settings": map[string]any{"network": "regtest", "znnUrl": node.URL},
+	})
+	if _, err := handleWalletSent(t.Context(), a, sentBody); err != nil {
+		t.Fatalf("handleWalletSent: %v", err)
+	}
+	afterSent, _ := a.Store.Load(swOwn.ID)
+	if !afterSent.Zenon.PublishedByWallet || afterSent.Zenon.HtlcID != deadWallet {
+		t.Fatalf("handleWalletSent did not set PublishedByWallet/HtlcID: %+v", afterSent.Zenon)
+	}
+	mOwn := &Manager{Store: a.Store, Chain: &stubBackend{feeRate: 2}, Znn: znn.New(node.URL), Network: "regtest"}
+	// While deadWallet is LIVE on-chain, replacement must be refused.
+	mu.Lock()
+	deadWalletLive = true
+	mu.Unlock()
+	if _, _, err := mOwn.VerifyZenon(t.Context(), swOwn.ID, ownCliHTLC); err == nil {
+		t.Fatal("VerifyZenon replaced a live wallet-published HTLC")
+	}
+	// When deadWallet is NOT in the contract (never landed), verified ownCliHTLC
+	// replaces it cleanly.
+	mu.Lock()
+	deadWalletLive = false
+	mu.Unlock()
+	replaced, _, err := mOwn.VerifyZenon(t.Context(), swOwn.ID, ownCliHTLC)
+	if err != nil || !replaced.Zenon.Verified || replaced.Zenon.HtlcID != ownCliHTLC || replaced.Zenon.PublishedByWallet {
+		t.Fatalf("VerifyZenon failed to replace dead wallet create: sw=%+v err=%v", replaced, err)
+	}
+
+	// 3. Wrong-hashlock HTLC sent to a swap that already has an unclaimed HtlcID
+	// must NOT overwrite its ExpirationTime or Amount.
+	swUnclaimed := &Swap{
+		ID: "001122334455cc02", Network: "regtest", Role: RoleParticipant, Leg: LegReceive,
+		State: StateFunded, SecretHash: hash1, AmountSats: 100_000,
+		Zenon: ZenonLeg{
+			SelfAddress: f03Mine, PeerAddress: f03Attacker, AmountDisplay: "10",
+			HtlcID: ownCliHTLC, ExpirationTime: 123456, Amount: "999",
+		},
+	}
+	mMixed := newManager(t, &stubBackend{feeRate: 2})
+	mMixed.Znn = znn.New(node.URL)
+	_ = mMixed.Store.Save(swUnclaimed)
+	if _, _, verr := mMixed.VerifyZenon(t.Context(), swUnclaimed.ID, htlcY); verr == nil {
+		t.Fatal("VerifyZenon accepted wrong-hashlock htlcY")
+	}
+	afterMixed, _ := mMixed.Store.Load(swUnclaimed.ID)
+	if afterMixed.Zenon.HtlcID != ownCliHTLC || afterMixed.Zenon.ExpirationTime != 123456 || afterMixed.Zenon.Amount != "999" {
+		t.Fatalf("wrong-hashlock htlcY clobbered existing unclaimed HTLC fields: %+v", afterMixed.Zenon)
+	}
+
+	// 4. AuditContract refuses adopting a secret hash already used by another swap.
+	mAud := newManager(t, &stubBackend{feeRate: 2})
+	refundKey := mustKey(t)
+	_, err = mAud.Create(CreateParams{
+		Role: RoleParticipant, Leg: LegSend, AmountSats: 100_000,
+		DestAddr: regtestDest, SecretHashHex: hex.EncodeToString(hash1),
+	})
+	if err != nil {
+		t.Fatalf("Create first hash1 swap: %v", err)
+	}
+	blankHashSw := &Swap{
+		ID: "001122334455cc03", Network: "regtest", Role: RoleParticipant, Leg: LegReceive,
+		State: StateAwaitingFunding, Key: mustKey(t), AmountSats: 100_000, DestAddr: regtestDest,
+	}
+	if err := mAud.Store.Save(blankHashSw); err != nil {
+		t.Fatalf("Save blankHashSw: %v", err)
+	}
+	cDup, err := BuildContract(refundKey.PKH, blankHashSw.Key.PKH, now+48*3600, hash1)
+	if err != nil {
+		t.Fatalf("BuildContract: %v", err)
+	}
+	if _, err := mAud.AuditContract(blankHashSw.ID, hex.EncodeToString(cDup)); err == nil {
+		t.Fatal("AuditContract allowed adopting a secret hash already used by another swap")
+	}
+
+	// 5. Concurrent VerifyZenon on two swaps with the same HTLC id lets at most one win.
+	mRace := newManager(t, &stubBackend{feeRate: 2})
+	mRace.Znn = znn.New(node.URL)
+	r1 := &Swap{
+		ID: "001122334455dd01", Network: "regtest", Role: RoleParticipant, Leg: LegSend,
+		State: StateAwaitingFunding, SecretHash: hash1, AmountSats: 100_000,
+		Zenon: ZenonLeg{SelfAddress: f03Mine, PeerAddress: f03Attacker, AmountDisplay: "10", TokenStandard: znn.ZnnTokenStandard},
+	}
+	r2 := &Swap{
+		ID: "001122334455dd02", Network: "regtest", Role: RoleParticipant, Leg: LegSend,
+		State: StateAwaitingFunding, SecretHash: hash1, AmountSats: 100_000,
+		Zenon: ZenonLeg{SelfAddress: f03Mine, PeerAddress: f03Attacker, AmountDisplay: "10", TokenStandard: znn.ZnnTokenStandard},
+	}
+	_ = mRace.Store.Save(r1)
+	_ = mRace.Store.Save(r2)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i, swID := range []string{r1.ID, r2.ID} {
+		wg.Add(1)
+		go func(idx int, id string) {
+			defer wg.Done()
+			<-start
+			_, _, errs[idx] = mRace.VerifyZenon(t.Context(), id, raceHTLC)
+		}(i, swID)
+	}
+	close(start)
+	wg.Wait()
+	r1After, _ := mRace.Store.Load(r1.ID)
+	r2After, _ := mRace.Store.Load(r2.ID)
+	verifiedCount := 0
+	if r1After.Zenon.Verified {
+		verifiedCount++
+	}
+	if r2After.Zenon.Verified {
+		verifiedCount++
+	}
+	if verifiedCount != 1 {
+		t.Fatalf("concurrent VerifyZenon resulted in %d verified swaps (errs=%v), want exactly 1",
+			verifiedCount, errs)
 	}
 }

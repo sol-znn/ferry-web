@@ -229,25 +229,38 @@ ok('an offer with a short secret hash is refused', Boolean(short.error), short.e
 // lists live in different languages. A term added to one and not the other turns
 // a filled-in form into a refusal nobody can act on, because the value it
 // objects to is not typeable.
+// Answering an offer from a counterparty (distinct secret hash, because reusing
+// a secret hash across two swaps in the same browser is refused so one Zenon
+// HTLC cannot back two Bitcoin payments).
+const peerOfferFields = {...offerFields, secretHash: 'cd'.repeat(32)}
+const peerOffer = 'swapoffer1:' + Buffer.from(JSON.stringify(peerOfferFields)).toString('base64url')
+const peerDecoded = await call('decodeOffer', {offer: peerOffer})
 const answer = {
-  role: decoded.yourRole,
-  leg: decoded.yourLeg,
-  amountSats: decoded.decoded.amountSats,
-  secretHashHex: decoded.decoded.secretHash,
-  zenonPeerAddress: decoded.decoded.zenonAddr ?? '',
-  zenonToken: decoded.decoded.zenonToken ?? '',
-  zenonAmount: decoded.decoded.zenonAmt ?? '',
+  role: peerDecoded.yourRole,
+  leg: peerDecoded.yourLeg,
+  amountSats: peerDecoded.decoded.amountSats,
+  secretHashHex: peerDecoded.decoded.secretHash,
+  zenonPeerAddress: peerDecoded.decoded.zenonAddr ?? '',
+  zenonToken: peerDecoded.decoded.zenonToken ?? '',
+  zenonAmount: peerDecoded.decoded.zenonAmt ?? '',
   // The receiving side does not carry their counterparty's pkh; only the side
   // building the contract does. Mirrors applyOffer.
   counterpartyPkhHex: '',
   // Theirs to supply, and the reason the form is not simply a display.
   destAddr: DEST,
   zenonSelfAddress: '',
-  offer: offered.offer,
+  offer: peerOffer,
 }
 const answered = await call('create', {...answer, settings: SETTINGS})
 ok('a form filled straight from an offer is accepted', !answered.error, answered.error)
 ok('and it takes the opposite side', answered.role === 'participant' && answered.leg === 'receive')
+
+const reused = await call('create', {...answer, settings: SETTINGS})
+ok(
+  'a second swap reusing the same secret hash is refused',
+  /already uses secret hash/.test(reused.error ?? ''),
+  reused.error ?? 'accepted',
+)
 
 // The check the locking exists to make unreachable. It is enforced in Go, so it
 // holds for a create that never went near the form.
@@ -324,7 +337,7 @@ const receiver = await call('create', {
   leg: 'receive',
   amountSats: 400000,
   destAddr: DEST,
-  secretHashHex: created.secretHashHex,
+  secretHashHex: 'ef'.repeat(32),
   settings: SETTINGS,
 })
 ok('the participant side is created from a hash', !receiver.error, receiver.error)
@@ -902,8 +915,11 @@ section('only the canonical contract encoding is audited')
 const sender2 = await call('create', {role: 'initiator', leg: 'send', amountSats: 400000, destAddr: DEST, settings: SETTINGS})
 const forReceiver = await call('counterparty', {id: sender2.id, pkhHex: receiver.key.pkhHex})
 ok('a contract redeemable by this key is built', /^[0-9a-f]+$/.test(forReceiver.contractHex ?? ''), forReceiver.error)
-// receiver was created with created.secretHashHex; this contract commits to
-// sender2's hash, so audit it on a swap that carries that hash instead.
+// receiver was created with a different hash; this contract commits to
+// sender2's hash, so model sender2 as the counterparty's browser while this
+// browser creates receiver2 with that hash.
+const sender2Saved = localStorage.getItem(`${swapPrefix}${sender2.id}`)
+localStorage.removeItem(`${swapPrefix}${sender2.id}`)
 const receiver2 = await call('create', {
   role: 'participant',
   leg: 'receive',
@@ -912,7 +928,9 @@ const receiver2 = await call('create', {
   secretHashHex: sender2.secretHashHex,
   settings: SETTINGS,
 })
+localStorage.setItem(`${swapPrefix}${sender2.id}`, sender2Saved)
 const forReceiver2 = await call('counterparty', {id: sender2.id, pkhHex: receiver2.key.pkhHex})
+localStorage.removeItem(`${swapPrefix}${sender2.id}`)
 const canonicalHex = forReceiver2.contractHex ?? forReceiver.contractHex
 const auditedOk = await call('audit', {id: receiver2.id, contractHex: canonicalHex})
 ok('the canonical contract audits clean', !auditedOk.error && auditedOk.contractHex === canonicalHex, auditedOk.error)
@@ -931,8 +949,12 @@ section('a contract already on the swap is answered, not re-applied')
 // event for each.
 {
   const sender = await call('create', {role: 'initiator', leg: 'send', amountSats: 400000, destAddr: DEST, settings: SETTINGS})
+  const senderSaved = localStorage.getItem(`${swapPrefix}${sender.id}`)
+  localStorage.removeItem(`${swapPrefix}${sender.id}`)
   const taker = await call('create', {role: 'participant', leg: 'receive', amountSats: 400000, destAddr: DEST, secretHashHex: sender.secretHashHex, settings: SETTINGS})
+  localStorage.setItem(`${swapPrefix}${sender.id}`, senderSaved)
   const forTaker = await call('counterparty', {id: sender.id, pkhHex: taker.key.pkhHex})
+  localStorage.removeItem(`${swapPrefix}${sender.id}`)
   const once = await call('audit', {id: taker.id, contractHex: forTaker.contractHex})
   const twice = await call('audit', {id: taker.id, contractHex: forTaker.contractHex})
   ok('the first audit takes the contract', !once.error && once.contractHex === forTaker.contractHex, once.error)
