@@ -698,8 +698,9 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*Swap, error) {
 	// transaction that did it is in the ledger forever, which is what turns
 	// pasting the 64 characters they revealed from a step into a fallback.
 	if m.Znn != nil && sw.SecretArrivesOnZenon() && len(sw.Secret) == 0 {
-		if secret, ferr := m.Znn.FindPreimage(ctx, sw.unlockPayee(), sw.SecretHash,
-			preimageSearchPages, preimageSearchPageSize); ferr == nil {
+		since := m.htlcCreateMomentumTime(ctx, sw)
+		if secret, ferr := m.Znn.FindPreimageSince(ctx, sw.unlockPayee(), sw.SecretHash,
+			since, preimageSearchPages, preimageSearchPageSize); ferr == nil {
 			sw.Secret = secret
 			// Finding it IS the observation that the leg was unlocked -- nothing
 			// else puts a matching preimage in a block sent to the contract -- and
@@ -709,6 +710,10 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*Swap, error) {
 			sw.Zenon.UnlockSeen = true
 			sw.log("preimage recovered from the counterparty's Zenon unlock and checked against "+
 				"this swap's hash: %s", hex.EncodeToString(secret))
+		} else if errors.Is(ferr, znn.ErrPreimageSearchTruncated) {
+			if !loggedOnce(sw, truncatedPreimageNote) {
+				sw.log("%s", truncatedPreimageNote)
+			}
 		} else if !loggedOnce(sw, noPreimageYetNote) {
 			// Once, not on every refresh: before they unlock, this failing is
 			// the normal state of the swap, not news.
@@ -738,19 +743,47 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*Swap, error) {
 	return sw, nil
 }
 
-// How far back to look for a counterparty's unlock. An unlock is one of the
-// last things the unlocking address does in a swap, so it is near the top of
-// their chain; ten pages of fifty survives a busy account without turning a
-// refresh into a ledger crawl.
+// How far back to look for a counterparty's unlock. When the HTLC create
+// block's momentum timestamp is known, the walk stops as soon as it reaches
+// older blocks, so a quiet contract still reads only one page while a busy
+// contract can page through up to 2,000 blocks per refresh before warning that
+// the search window was truncated.
 const (
-	preimageSearchPages    = 10
+	preimageSearchPages    = 40
 	preimageSearchPageSize = 50
 )
+
+// htlcCreateMomentumTime returns the momentum timestamp when this swap's Zenon
+// HTLC was confirmed, caching it on the swap so subsequent refreshes need no
+// extra RPC. Returns 0 if the HTLC id is not known or not yet confirmed.
+func (m *Manager) htlcCreateMomentumTime(ctx context.Context, sw *Swap) int64 {
+	if sw.Zenon.CreatedAtMomentum > 0 {
+		return sw.Zenon.CreatedAtMomentum
+	}
+	htlcID := strings.TrimSpace(sw.Zenon.HtlcID)
+	if m.Znn == nil || htlcID == "" {
+		return 0
+	}
+	b, err := m.Znn.GetAccountBlockByHash(ctx, htlcID)
+	if err != nil || b == nil || b.ConfirmationDetail == nil || b.ConfirmationDetail.MomentumTimestamp <= 0 {
+		return 0
+	}
+	sw.Zenon.CreatedAtMomentum = b.ConfirmationDetail.MomentumTimestamp
+	return sw.Zenon.CreatedAtMomentum
+}
 
 // noPreimageYetNote is logged once, because before the counterparty unlocks,
 // not finding a preimage is the swap working normally rather than a problem.
 const noPreimageYetNote = "watching the counterparty's Zenon address for the unlock that reveals " +
 	"the preimage; it will be picked up here automatically, and can still be pasted in by hand"
+
+// truncatedPreimageNote is logged once when the HTLC contract's chain has more
+// recent calls than the automatic search window covers before reaching the
+// swap's creation momentum.
+const truncatedPreimageNote = "WARNING: the Zenon HTLC contract received more blocks than ferry's " +
+	"automatic preimage search window could scan without reaching this swap's HTLC creation time. " +
+	"The counterparty may have already unlocked; inspect the HTLC transaction on a Zenon explorer " +
+	"and paste the preimage by hand if so."
 
 // confirmationsTracked is how deep this app keeps counting.
 //
@@ -1492,11 +1525,12 @@ func (m *Manager) VerifyZenon(ctx context.Context, id, htlcID string) (*Swap, *z
 			// It ran to completion. If it was unlocked, the preimage is public
 			// in the unlocking transaction, and finding it is worth far more to
 			// this user than the verification they asked for.
-			if len(sw.Secret) == 0 && sw.SecretArrivesOnZenon() && sw.Zenon.PeerAddress != "" {
-				if secret, ferr := client.FindPreimage(ctx, sw.Zenon.PeerAddress, sw.SecretHash,
-					preimageSearchPages, preimageSearchPageSize); ferr == nil {
+			if len(sw.Secret) == 0 && sw.SecretArrivesOnZenon() {
+				sw.Zenon.HtlcID = htlcID
+				since := m.htlcCreateMomentumTime(ctx, sw)
+				if secret, ferr := client.FindPreimageSince(ctx, sw.unlockPayee(), sw.SecretHash,
+					since, preimageSearchPages, preimageSearchPageSize); ferr == nil {
 					sw.Secret = secret
-					sw.Zenon.HtlcID = htlcID
 					sw.Zenon.UnlockSeen = true
 					sw.log("Zenon HTLC %s is gone from the contract because it was unlocked; the "+
 						"preimage was read out of that transaction and checked against this "+

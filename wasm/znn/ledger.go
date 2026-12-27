@@ -35,6 +35,35 @@ const HtlcContractAddress = "z1qxemdeddedxhtlcxxxxxxxxxxxxxxxxxygecvw"
 // unknown hash with a null result and an unknown HTLC id with an error.
 var ErrNoResult = errors.New("the node returned no result")
 
+// ErrPreimageSearchTruncated is returned when a preimage search hits its page
+// limit while older blocks still exist on the chain and before reaching the
+// swap's creation momentum. Callers must not present this as "not unlocked yet".
+var ErrPreimageSearchTruncated = errors.New("preimage search reached its page limit before checking older blocks")
+
+// hasMorePages reports whether ledger.getAccountBlocksByPage has older pages
+// behind `page`.
+//
+// go-zenon's GetAccountBlocksByPage delegates to GetAccountBlocksByHeight,
+// which populates List and Count (the account's frontier height) and never sets
+// More -- so testing list.More alone stops after page 0 (the newest 50 blocks).
+// Rely on Count and a full page instead, stopping as soon as the page is short,
+// empty, reaches block height 1, or covers Count.
+func hasMorePages(list *AccountBlockList, page, pageSize int) bool {
+	if list == nil || len(list.List) == 0 || pageSize <= 0 {
+		return false
+	}
+	if len(list.List) < pageSize {
+		return false
+	}
+	if oldest := list.List[len(list.List)-1]; oldest != nil && oldest.Height == 1 {
+		return false
+	}
+	if list.Count > 0 {
+		return (page+1)*pageSize < list.Count
+	}
+	return list.More || len(list.List) >= pageSize
+}
+
 // AccountBlock is the subset of a block this package reads. The node marshals
 // Data as []byte, so it arrives base64-encoded.
 type AccountBlock struct {
@@ -170,9 +199,24 @@ func (c *Client) WhatHappenedTo(ctx context.Context, htlcID string) HtlcFate {
 // that really had published the preimage, which the counterparty could not find.
 func (c *Client) FindPreimage(ctx context.Context, payee string, secretHash []byte,
 	maxPages, pageSize int) ([]byte, error) {
+	return c.FindPreimageSince(ctx, payee, secretHash, 0, maxPages, pageSize)
+}
+
+// FindPreimageSince behaves like FindPreimage, stopping once confirmed blocks
+// are strictly older than sinceMomentumUnix (a Zenon chain momentum timestamp,
+// such as the HTLC create block's ConfirmationDetail.MomentumTimestamp). When
+// the page budget is exhausted before reaching sinceMomentumUnix (or the start
+// of the chain when sinceMomentumUnix is 0), the returned error wraps
+// ErrPreimageSearchTruncated so callers do not mistake a truncated scan for
+// "not unlocked yet".
+func (c *Client) FindPreimageSince(ctx context.Context, payee string, secretHash []byte,
+	sinceMomentumUnix int64, maxPages, pageSize int) ([]byte, error) {
 
 	if len(secretHash) != HashLockSize {
 		return nil, fmt.Errorf("secret hash must be %d bytes, got %d", HashLockSize, len(secretHash))
+	}
+	if maxPages <= 0 || pageSize <= 0 {
+		return nil, errors.New("preimage search requires positive maxPages and pageSize")
 	}
 	// A blank payee is not a refusal. The payee was only ever an optimisation --
 	// the preimage is self-identifying, so the contract's own chain can be walked
@@ -186,28 +230,35 @@ func (c *Client) FindPreimage(ctx context.Context, payee string, secretHash []by
 	// a lost swap.
 	payee = strings.TrimSpace(payee)
 	if payee != "" {
-		if secret, err := c.preimageFromSends(ctx, payee, secretHash, maxPages, pageSize); err == nil {
+		if secret, err := c.preimageFromSends(ctx, payee, secretHash, sinceMomentumUnix, maxPages, pageSize); err == nil {
 			return secret, nil
 		}
 	}
-	return c.preimageFromContract(ctx, payee, secretHash, maxPages, pageSize)
+	return c.preimageFromContract(ctx, payee, secretHash, sinceMomentumUnix, maxPages, pageSize)
 }
 
 // preimageFromSends searches one address's own sends to the HTLC contract.
 func (c *Client) preimageFromSends(ctx context.Context, unlocker string, secretHash []byte,
-	maxPages, pageSize int) ([]byte, error) {
+	sinceMomentumUnix int64, maxPages, pageSize int) ([]byte, error) {
 
 	for page := range maxPages {
 		list, err := c.AccountBlocksByPage(ctx, unlocker, page, pageSize)
 		if err != nil {
 			return nil, err
 		}
+		reachedAnchor := false
 		for _, b := range list.List {
+			if b != nil && sinceMomentumUnix > 0 && b.ConfirmationDetail != nil &&
+				b.ConfirmationDetail.MomentumTimestamp > 0 &&
+				b.ConfirmationDetail.MomentumTimestamp < sinceMomentumUnix {
+				reachedAnchor = true
+				break
+			}
 			if secret := searchBlock(b, secretHash); secret != nil {
 				return secret, nil
 			}
 		}
-		if !list.More || len(list.List) == 0 {
+		if reachedAnchor || !hasMorePages(list, page, pageSize) {
 			break
 		}
 	}
@@ -234,16 +285,29 @@ func (c *Client) preimageFromSends(ctx context.Context, unlocker string, secretH
 // between a slow search and no search at all for somebody who never recorded
 // the counterparty's address.
 func (c *Client) preimageFromContract(ctx context.Context, payee string, secretHash []byte,
-	maxPages, pageSize int) ([]byte, error) {
+	sinceMomentumUnix int64, maxPages, pageSize int) ([]byte, error) {
 
 	payee = strings.TrimSpace(payee)
+	scanned := 0
+	truncated := false
 	for page := range maxPages {
 		list, err := c.AccountBlocksByPage(ctx, HtlcContractAddress, page, pageSize)
 		if err != nil {
 			return nil, err
 		}
+		reachedAnchor := false
 		for _, b := range list.List {
-			if b == nil || isZeroHash(b.FromBlockHash) {
+			if b == nil {
+				continue
+			}
+			if sinceMomentumUnix > 0 && b.ConfirmationDetail != nil &&
+				b.ConfirmationDetail.MomentumTimestamp > 0 &&
+				b.ConfirmationDetail.MomentumTimestamp < sinceMomentumUnix {
+				reachedAnchor = true
+				break
+			}
+			scanned++
+			if isZeroHash(b.FromBlockHash) {
 				continue
 			}
 			if payee != "" && !paysTo(b, payee) {
@@ -259,14 +323,21 @@ func (c *Client) preimageFromContract(ctx context.Context, payee string, secretH
 				return secret, nil
 			}
 		}
-		if !list.More || len(list.List) == 0 {
+		if reachedAnchor || !hasMorePages(list, page, pageSize) {
 			break
 		}
+		if page == maxPages-1 {
+			truncated = true
+		}
+	}
+	if truncated {
+		return nil, fmt.Errorf("%w: searched the newest %d HTLC contract blocks without finding "+
+			"the unlock or reaching the start of the swap", ErrPreimageSearchTruncated, scanned)
 	}
 	if payee == "" {
-		return nil, fmt.Errorf("no call to the HTLC contract in the last %d blocks reveals a "+
+		return nil, fmt.Errorf("no call to the HTLC contract in the %d searched blocks reveals a "+
 			"preimage matching this swap's hash; it may not have been unlocked yet",
-			maxPages*pageSize)
+			scanned)
 	}
 	return nil, fmt.Errorf("no unlock paying %s reveals a preimage matching this swap's hash; "+
 		"they may not have unlocked it yet", payee)
@@ -374,7 +445,7 @@ func (c *Client) FindHtlcCreates(ctx context.Context, creator string, hashLock [
 		for _, b := range list.List {
 			found = collectCreates(b, hashLock, found)
 		}
-		if !list.More || len(list.List) == 0 {
+		if !hasMorePages(list, page, pageSize) {
 			break
 		}
 	}
