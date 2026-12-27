@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
 	"strings"
 	"time"
 
@@ -116,6 +117,12 @@ type walletBlockPlan struct {
 	// Warnings are things that are true and worth knowing, but do not stop the
 	// call. A refusal is an error instead.
 	Warnings []string `json:"warnings,omitempty"`
+	// Discrepancy is true when a public-preimage participant unlock waived one
+	// or more pre-commitment checks (under 2h left, leg-ordering violation,
+	// unverified verdict, missing/uncheckable terms, unexpected creator, or an
+	// explicitly confirmed token/amount mismatch). Auto Mode stops before
+	// signing whenever this is true so the user reads the warning first.
+	Discrepancy bool `json:"discrepancy,omitempty"`
 
 	// Signer is the account this plan was built for, restated so the page can
 	// tell that the wallet has not changed account since. It is also what
@@ -151,6 +158,11 @@ type walletBlockReq struct {
 	ChainID  uint64   `json:"chainId,omitempty"`
 	NodeURL  string   `json:"nodeUrl,omitempty"`
 	Settings Settings `json:"settings"`
+	// AllowMismatch explicitly confirms a public-preimage participant unlock
+	// against an HTLC whose token or amount disagrees with the agreed terms.
+	// Refused by default so a decoy HTLC cannot hijack the unlock and mark the
+	// swap settled while the real ZNN stays unclaimed.
+	AllowMismatch bool `json:"allowMismatch,omitempty"`
 }
 
 func handleWalletBlock(ctx context.Context, a *API, body []byte) (any, error) {
@@ -207,7 +219,7 @@ func handleWalletBlock(ctx context.Context, a *API, body []byte) (any, error) {
 	case "create":
 		err = planCreate(ctx, mgr, sw, from, mom, plan)
 	case "unlock":
-		err = planUnlock(ctx, mgr, sw, from, plan)
+		err = planUnlock(ctx, mgr, sw, from, req.AllowMismatch, plan)
 	case "reclaim":
 		err = planReclaim(ctx, mgr, sw, from, mom, plan)
 	default:
@@ -355,7 +367,7 @@ func planCreate(ctx context.Context, mgr *Manager, sw *Swap, from string, mom *z
 
 // planUnlock builds htlc.Unlock — taking the ZNN out of the counterparty's HTLC
 // by revealing the preimage.
-func planUnlock(ctx context.Context, mgr *Manager, sw *Swap, from string,
+func planUnlock(ctx context.Context, mgr *Manager, sw *Swap, from string, allowMismatch bool,
 	plan *walletBlockPlan) error {
 
 	if sw.ZenonHtlcIsOurs() {
@@ -379,11 +391,14 @@ func planUnlock(ctx context.Context, mgr *Manager, sw *Swap, from string,
 	//
 	// When the secret is ALREADY public (participant on the send leg, who only
 	// learned the preimage after the initiator published it on Bitcoin), the
-	// Bitcoin leg is already spent and pre-commitment checks (2h MinRemaining,
-	// leg ordering, amount/token, stored verdict) protect nothing and would only
-	// block the victim from claiming their ZNN before expiry. In that case we
-	// enforce only what makes the unlock valid and payable to this user, and
-	// surface any other mismatches as warnings.
+	// Bitcoin leg is already spent and pre-commitment time checks (2h
+	// MinRemaining, leg ordering) or a stale stored verdict protect nothing and
+	// would only block the victim from claiming their ZNN before expiry.
+	//
+	// Token and amount mismatches are NOT waived silently: a short or
+	// wrong-token decoy HTLC would set UnlockHash and hide the unlock flow
+	// while the real HTLC expires. They require explicit confirmation
+	// (allowMismatch) after the user has checked for a matching HTLC with Find.
 	if sw.UnlockRevealsSecret() {
 		if missing := sw.MissingZenonTerms(); len(missing) > 0 {
 			return fmt.Errorf("not unlocking: %s. An unlock publishes the preimage, and against an "+
@@ -414,9 +429,11 @@ func planUnlock(ctx context.Context, mgr *Manager, sw *Swap, from string,
 				htlcID, err)
 		}
 	} else {
-		// Public-preimage participant claim: enforce only live unlockability
-		// and recipient ownership; report any other mismatches as warnings.
-		if !strings.EqualFold(strings.TrimPrefix(info.ID, "0x"), strings.TrimPrefix(htlcID, "0x")) {
+		// Public-preimage participant claim: always enforce live unlockability
+		// and recipient ownership; require explicit confirmation for token or
+		// amount mismatches; waive only time/ordering/verdict/uncheckable
+		// checks and surface each one as a clear warning with Discrepancy=true.
+		if !sameHtlcID(info.ID, htlcID) {
 			return fmt.Errorf("the node answered with HTLC %s, not %s", info.ID, htlcID)
 		}
 		if info.HashType != znn.HashTypeSHA256 {
@@ -441,6 +458,7 @@ func planUnlock(ctx context.Context, mgr *Manager, sw *Swap, from string,
 					htlcID, info.HashLocked, self)
 			}
 		} else {
+			plan.Discrepancy = true
 			plan.Warnings = append(plan.Warnings, fmt.Sprintf(
 				"This swap records no Zenon address of your own; unlocking pays %s.", info.HashLocked))
 		}
@@ -452,16 +470,82 @@ func planUnlock(ctx context.Context, mgr *Manager, sw *Swap, from string,
 			return fmt.Errorf("HTLC %s expired at %s (chain time %s) and can no longer be unlocked",
 				htlcID, utcTime(info.ExpirationTime), utcTime(now))
 		}
-		// Run the full verification only to inform the user of any remaining
-		// discrepancies (under 2h left, leg-ordering violation, amount/token, or
-		// unverified state) without blocking their claim.
-		if fullErr := mgr.Znn.Verify(info, want); fullErr != nil {
+
+		// Token and amount mismatches require explicit confirmation so a decoy
+		// HTLC cannot trick the user (or Auto Mode) into marking the swap
+		// settled while a full-value HTLC goes unclaimed.
+		var valueMismatches []string
+		if want.ExpectTokenStandard != "" && !strings.EqualFold(info.TokenStandard, want.ExpectTokenStandard) {
+			valueMismatches = append(valueMismatches, fmt.Sprintf(
+				"holds token %s instead of the agreed %s", info.TokenStandard, want.ExpectTokenStandard))
+		} else if want.MinAmount != nil {
+			amt, ok := new(big.Int).SetString(info.Amount, 10)
+			if !ok {
+				valueMismatches = append(valueMismatches, fmt.Sprintf("has non-numeric amount %q", info.Amount))
+			} else if amt.Cmp(want.MinAmount) < 0 {
+				valueMismatches = append(valueMismatches, fmt.Sprintf(
+					"holds %s base units, below the agreed %s", amt.String(), want.MinAmount.String()))
+			}
+		}
+		if len(valueMismatches) > 0 {
+			if !allowMismatch {
+				return fmt.Errorf("refusing to unlock HTLC %s without explicit confirmation because it %s. "+
+					"Unlocking a short or wrong-token decoy marks this leg settled and hides the unlock flow — "+
+					"press Find it first to check for a matching HTLC, or confirm explicitly if this is the only one",
+					htlcID, strings.Join(valueMismatches, "; "))
+			}
+			plan.Discrepancy = true
 			plan.Warnings = append(plan.Warnings, fmt.Sprintf(
-				"Claiming with an already-public preimage despite verification warning: %v", fullErr))
-		} else if !sw.Zenon.Verified {
-			plan.Warnings = append(plan.Warnings,
-				"This HTLC had not been marked verified earlier, but it is live, matches the "+
-					"public preimage, and pays your address.")
+				"Claiming with an already-public preimage despite token/amount mismatch (%s) after explicit confirmation.",
+				strings.Join(valueMismatches, "; ")))
+		}
+
+		// Surface all waived pre-commitment discrepancies in plain language
+		// (without Verify's "so this is a refusal" wording) and mark
+		// plan.Discrepancy so Auto Mode pauses for the user to review them.
+		addedWarning := plan.Discrepancy
+		addDiscrepancy := func(msg string) {
+			plan.Discrepancy = true
+			addedWarning = true
+			plan.Warnings = append(plan.Warnings, msg)
+		}
+		if amt := strings.TrimSpace(sw.Zenon.AmountDisplay); amt == "" || zeroAmount(amt) {
+			addDiscrepancy("This swap records no agreed Zenon amount, so the HTLC amount could not be checked against an agreement.")
+		} else if want.AmountUncheckable != "" {
+			addDiscrepancy(fmt.Sprintf(
+				"The agreed Zenon amount could not be checked against the node (%s); claiming with the already-public preimage.",
+				want.AmountUncheckable))
+		}
+		if want.ExpectSender != "" && !strings.EqualFold(info.TimeLocked, want.ExpectSender) {
+			addDiscrepancy(fmt.Sprintf(
+				"HTLC creator is %s rather than the recorded counterparty %s.",
+				info.TimeLocked, want.ExpectSender))
+		}
+		if want.Now > 0 && want.MinRemaining > 0 {
+			left := time.Duration(info.ExpirationTime-want.Now) * time.Second
+			if left < want.MinRemaining {
+				addDiscrepancy(fmt.Sprintf(
+					"Only %s remains before HTLC expiry (%s, chain time %s) — below the normal %s margin, claiming now while the preimage is already public.",
+					left.Truncate(time.Second), utcTime(info.ExpirationTime), utcTime(want.Now), want.MinRemaining))
+			}
+		}
+		if want.MinExpiration > 0 && info.ExpirationTime < want.MinExpiration {
+			addDiscrepancy(fmt.Sprintf(
+				"HTLC expires at %s, earlier than the %s leg-ordering margin after the Bitcoin locktime; claiming now because the preimage is already public.",
+				utcTime(info.ExpirationTime), utcTime(want.MinExpiration)))
+		}
+		if want.MaxExpiration > 0 && info.ExpirationTime > want.MaxExpiration {
+			addDiscrepancy(fmt.Sprintf(
+				"HTLC expires at %s, later than %s; claiming now because the preimage is already public.",
+				utcTime(info.ExpirationTime), utcTime(want.MaxExpiration)))
+		}
+		if !sw.Zenon.Verified {
+			plan.Discrepancy = true
+			if !addedWarning {
+				plan.Warnings = append(plan.Warnings,
+					"This HTLC had not been marked verified earlier, but it is live, matches the "+
+						"public preimage, and pays your address.")
+			}
 		}
 	}
 	id, err := hex.DecodeString(htlcID)
