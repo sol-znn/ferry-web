@@ -35,6 +35,12 @@ const HtlcContractAddress = "z1qxemdeddedxhtlcxxxxxxxxxxxxxxxxxygecvw"
 // unknown hash with a null result and an unknown HTLC id with an error.
 var ErrNoResult = errors.New("the node returned no result")
 
+// ErrPreimageTooLong is returned when an htlc.Unlock on Zenon revealed a
+// preimage matching this swap's hashlock whose length exceeds Bitcoin's 32-byte
+// preimage limit (possible when an HTLC was created with keyMaxSize > 32, such
+// as via znn-cli).
+var ErrPreimageTooLong = errors.New("unlock revealed a preimage longer than Bitcoin's 32-byte limit")
+
 // AccountBlock is the subset of a block this package reads. The node marshals
 // Data as []byte, so it arrives base64-encoded.
 type AccountBlock struct {
@@ -150,12 +156,11 @@ func (c *Client) WhatHappenedTo(ctx context.Context, htlcID string) HtlcFate {
 // FindPreimage looks for the secret an unlock published, given the address the
 // HTLC pays.
 //
-// It matches by hashing rather than by decoding the contract's ABI: every
-// candidate 32-byte window in the block's data is hashed and compared to the
-// hash both legs committed to. The preimage is self-identifying, so nothing has
-// to be known about the encoding around it, and a false positive would require
-// finding a second preimage of SHA-256. That is also what keeps both searches
-// below honest.
+// It decodes htlc.Unlock(hash, bytes) at its exact dynamic byte length (falling
+// back to a 32-byte sliding window for non-standard payloads) and verifies the
+// candidate by SHA-256 against the hash both legs committed to. The preimage is
+// self-identifying, so a false positive would require finding a second preimage
+// of SHA-256. That is also what keeps both searches below honest.
 //
 // Two searches, because there are two ways to reach the same transaction and
 // only the second always works. The first assumes the party being paid is the
@@ -186,8 +191,12 @@ func (c *Client) FindPreimage(ctx context.Context, payee string, secretHash []by
 	// a lost swap.
 	payee = strings.TrimSpace(payee)
 	if payee != "" {
-		if secret, err := c.preimageFromSends(ctx, payee, secretHash, maxPages, pageSize); err == nil {
+		secret, err := c.preimageFromSends(ctx, payee, secretHash, maxPages, pageSize)
+		if err == nil {
 			return secret, nil
+		}
+		if errors.Is(err, ErrPreimageTooLong) {
+			return nil, err
 		}
 	}
 	return c.preimageFromContract(ctx, payee, secretHash, maxPages, pageSize)
@@ -203,7 +212,11 @@ func (c *Client) preimageFromSends(ctx context.Context, unlocker string, secretH
 			return nil, err
 		}
 		for _, b := range list.List {
-			if secret := searchBlock(b, secretHash); secret != nil {
+			secret, serr := searchBlock(b, secretHash)
+			if serr != nil {
+				return nil, serr
+			}
+			if secret != nil {
 				return secret, nil
 			}
 		}
@@ -255,7 +268,9 @@ func (c *Client) preimageFromContract(ctx context.Context, payee string, secretH
 				// looking at the others.
 				continue
 			}
-			if secret := searchBlock(caller, secretHash); secret != nil {
+			if secret, serr := searchBlock(caller, secretHash); serr != nil {
+				return nil, serr
+			} else if secret != nil {
 				return secret, nil
 			}
 		}
@@ -296,40 +311,61 @@ func isZeroHash(h string) bool {
 }
 
 // searchBlock looks in one block and the blocks batched under it.
-func searchBlock(b *AccountBlock, secretHash []byte) []byte {
+func searchBlock(b *AccountBlock, secretHash []byte) ([]byte, error) {
 	if b == nil {
-		return nil
+		return nil, nil
 	}
 	if b.ToHtlcContract() {
-		if secret := scanForPreimage(b.DataBytes(), secretHash); secret != nil {
-			return secret
+		if secret, err := scanForPreimage(b.DataBytes(), secretHash); err != nil {
+			return nil, err
+		} else if secret != nil {
+			return secret, nil
 		}
 	}
 	// A block can carry descendants, and a batched unlock is still an unlock.
 	for _, d := range b.DescendantBlocks {
-		if secret := searchBlock(d, secretHash); secret != nil {
-			return secret
+		if secret, err := searchBlock(d, secretHash); err != nil {
+			return nil, err
+		} else if secret != nil {
+			return secret, nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
-// scanForPreimage slides a 32-byte window over data looking for the preimage.
-// A byte at a time rather than in ABI-sized steps: the encoding pads to 32-byte
-// boundaries today, but a scan that assumes the alignment silently stops working
-// if that changes, and hashing a few hundred windows costs nothing.
-func scanForPreimage(data, secretHash []byte) []byte {
+// scanForPreimage extracts the preimage from an htlc.Unlock payload.
+//
+// It first ABI-decodes Unlock(hash, bytes) at its exact dynamic byte length so
+// preimages shorter than 32 bytes -- which go-zenon accepts whenever
+// len(preimage) <= keyMaxSize -- are found just as reliably as 32-byte ones,
+// and an oversized matching preimage (>32 bytes) is reported explicitly via
+// ErrPreimageTooLong instead of silently ignored. If the data is not
+// canonically ABI-encoded, it falls back to a 32-byte sliding window.
+func scanForPreimage(data, secretHash []byte) ([]byte, error) {
+	if pre, ok := UnpackUnlockPreimage(data); ok && len(pre) > 0 {
+		sum := sha256.Sum256(pre)
+		if bytes.Equal(sum[:], secretHash) {
+			if len(pre) > HashLockSize {
+				return nil, fmt.Errorf("%w: an unlock call carried a %d-byte preimage matching "+
+					"this swap's hash, which exceeds Bitcoin's 32-byte script limit (if your "+
+					"HTLC has keyMaxSize 32, Zenon rejected that unlock and your ZNN is still "+
+					"locked and reclaimable; if keyMaxSize is larger, Bitcoin cannot redeem with it)",
+					ErrPreimageTooLong, len(pre))
+			}
+			return pre, nil
+		}
+	}
 	const size = HashLockSize
 	if len(data) < size {
-		return nil
+		return nil, nil
 	}
 	for i := 0; i+size <= len(data); i++ {
 		sum := sha256.Sum256(data[i : i+size])
 		if bytes.Equal(sum[:], secretHash) {
-			return bytes.Clone(data[i : i+size])
+			return bytes.Clone(data[i : i+size]), nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // HtlcCandidate is one call into the HTLC contract that looks like the create

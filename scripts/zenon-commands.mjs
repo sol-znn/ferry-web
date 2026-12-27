@@ -132,6 +132,10 @@ for (const [name, sw, ctx] of [
     text.includes("As of the last refresh: the contract holds 100000 sat"),
   );
   ok(
+    "and it warns that znn-cli hardcodes keyMaxSize=255",
+    text.includes("keyMaxSize=255") && text.includes("#   keyMaxSize 32"),
+  );
+  ok(
     "with nothing executable but, at most, a reclaim",
     commands(sw).every((l) => l.startsWith("znn-cli htlc.reclaim ")),
     commands(sw).join(" | "),

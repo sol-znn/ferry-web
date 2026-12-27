@@ -1312,16 +1312,23 @@ async function downloadRecovery() {
           swap.fundingCommitBlocker
         "
         variant="warn"
-        summary="Not locking ZNN yet: their Bitcoin funding is not settled"
+        :summary="
+          swap.fundingCommitBlocker.includes('exact 32-byte')
+            ? 'Cannot lock ZNN against this Bitcoin contract'
+            : 'Not locking ZNN yet: their Bitcoin funding is not settled'
+        "
       >
         <p>
           {{
             swap.fundingCommitBlocker.charAt(0).toUpperCase() + swap.fundingCommitBlocker.slice(1)
-          }}. Your Zenon HTLC answers that payment, so it waits until the payment is mined and
-          covers the agreed amount. A payment still in a mempool is one its sender can replace
-          &mdash; and they already hold the secret that would open your HTLC.
+          }}.
+          <template v-if="!swap.fundingCommitBlocker.includes('exact 32-byte')">
+            Your Zenon HTLC answers that payment, so it waits until the payment is mined and
+            covers the agreed amount. A payment still in a mempool is one its sender can replace
+            &mdash; and they already hold the secret that would open your HTLC.
+          </template>
         </p>
-        <p class="mt-2">
+        <p v-if="!swap.fundingCommitBlocker.includes('exact 32-byte')" class="mt-2">
           Refresh keeps checking. The create appears &mdash; and runs by itself under Auto Mode
           &mdash; once it is settled. No znn-cli create command is printed for this leg at any
           point: a terminal runs no check, so the wallet button is the way to create it.
@@ -1586,7 +1593,7 @@ async function downloadRecovery() {
             spellcheck="false"
             autocapitalize="none"
             autocomplete="off"
-            placeholder="64 hex chars"
+            placeholder="up to 64 hex chars"
             class="font-mono"
           />
           <Button

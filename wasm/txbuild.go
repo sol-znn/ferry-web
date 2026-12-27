@@ -108,11 +108,22 @@ func BuildRedeem(contract []byte, funding FundingOutput, key *SwapKey, secret []
 	if !bytes.Equal(details.PkhRedeem, key.PKH) {
 		return nil, errors.New("this swap's redeem key does not match the contract's redeem pubkey hash")
 	}
-	// Length before hash: the contract's OP_SIZE clause rejects any other
-	// length whatever it hashes to, so a wrong length deserves the error that
+	if err := checkSecretHash(details.SecretHash); err != nil {
+		return nil, err
+	}
+	// Length before hash: the contract's OP_SIZE clause rejects out-of-range
+	// lengths whatever they hash to, so a wrong length deserves the error that
 	// names the real problem.
-	if len(secret) != SecretSize {
-		return nil, fmt.Errorf("secret must be %d bytes, got %d", SecretSize, len(secret))
+	if len(secret) == 0 {
+		return nil, errors.New("secret must not be empty")
+	}
+	if details.ExactSecretSize {
+		if len(secret) != SecretSize {
+			return nil, fmt.Errorf("this legacy contract requires an exact %d-byte secret, got %d",
+				SecretSize, len(secret))
+		}
+	} else if len(secret) > SecretSize {
+		return nil, fmt.Errorf("secret must be at most %d bytes, got %d", SecretSize, len(secret))
 	}
 	if !bytes.Equal(SHA256(secret), details.SecretHash) {
 		return nil, errors.New("secret does not hash to the contract's secret hash")

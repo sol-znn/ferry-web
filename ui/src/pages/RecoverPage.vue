@@ -315,7 +315,7 @@ async function rebuild() {
             spellcheck="false"
             autocapitalize="none"
             autocomplete="off"
-            placeholder="64 hex chars, blank = build the refund"
+            placeholder="up to 64 hex chars, blank = build the refund"
             class="font-mono"
           />
         </div>

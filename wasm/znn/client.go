@@ -8,7 +8,9 @@ package znn
 // net/http is deliberately absent: see the note in chain/esplora.go and the
 // package comment on httpx.
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -369,6 +371,11 @@ type VerifyParams struct {
 	// was agreed and then not checked must not be reported as one that matched.
 	AmountUncheckable string
 
+	// MaxKeyMaxSize, when > 0, is the largest acceptable keyMaxSize. Set to 32
+	// for a participant's own Zenon HTLC so a keyMaxSize=255 entry (as created
+	// by znn-cli) is refused before the counterparty can unlock it with a
+	// >32-byte preimage that Bitcoin's contract rejects.
+	MaxKeyMaxSize int
 	// Now is the chain's own clock -- the frontier momentum timestamp. The
 	// contract compares expirationTime against momentum time, not against the
 	// verifying machine's wall clock, so every time comparison here uses this.
@@ -456,12 +463,23 @@ func (c *Client) Verify(info *HtlcInfo, want VerifyParams) error {
 		problems = append(problems, fmt.Sprintf(
 			"keyMaxSize is %d, must be at least 32 to accept the 32-byte secret", info.KeyMaxSize))
 	}
+	if want.MaxKeyMaxSize > 0 && info.KeyMaxSize > want.MaxKeyMaxSize {
+		problems = append(problems, fmt.Sprintf(
+			"keyMaxSize is %d, must be at most %d so the counterparty cannot unlock Zenon with "+
+				"a preimage longer than Bitcoin's %d-byte limit (this HTLC is already locked "+
+				"on-chain -- do not create another; reclaim it after expiry)",
+			info.KeyMaxSize, want.MaxKeyMaxSize, want.MaxKeyMaxSize))
+	}
 	if want.SecretHashHex != "" {
 		got := info.HashLockHex()
 		if !strings.EqualFold(got, want.SecretHashHex) {
 			problems = append(problems, fmt.Sprintf(
 				"hashlock is %s, expected %s", got, want.SecretHashHex))
 		}
+	}
+	emptyHash := sha256.Sum256(nil)
+	if rawHash, herr := info.HashLockBytes(); herr == nil && bytes.Equal(rawHash, emptyHash[:]) {
+		problems = append(problems, "hashlock is SHA-256 of the empty preimage")
 	}
 	if want.ExpectRecipient != "" && !strings.EqualFold(info.HashLocked, want.ExpectRecipient) {
 		problems = append(problems, fmt.Sprintf(

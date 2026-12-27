@@ -12,13 +12,31 @@ import (
 	"github.com/btcsuite/btcd/txscript"
 )
 
-// SecretSize is the fixed preimage length. The contract enforces it with
-// OP_SIZE so that a counterparty on a chain with a different maximum data size
-// cannot exploit the mismatch.
+// SecretSize is the maximum preimage length (and the length NewSecret
+// generates).
 //
-// 32 also sits inside Zenon's accepted preimage range (1..255, default 32), so
-// the same secret works unmodified on both legs of a BTC<->ZNN swap.
+// go-zenon's embedded HTLC contract enforces keyMaxSize only as an upper bound
+// (len(preimage) <= keyMaxSize) with no minimum length. The Bitcoin contract
+// therefore enforces OP_SIZE < SecretSize+1 (at most 32 bytes) rather than
+// OP_SIZE == 32, so every non-empty preimage that can unlock the Zenon leg can
+// also redeem the Bitcoin leg. Empty preimages are excluded by rejecting
+// SHA-256("") as a secret hash.
 const SecretSize = 32
+
+var emptySecretHash = sha256.Sum256(nil)
+
+// checkSecretHash rejects malformed secret hashes and the hash of the empty
+// preimage, whose preimage is publicly known and cannot be represented as a
+// non-empty secret on a swap record.
+func checkSecretHash(secretHash []byte) error {
+	if len(secretHash) != sha256.Size {
+		return fmt.Errorf("secret hash must be %d bytes, got %d", sha256.Size, len(secretHash))
+	}
+	if bytes.Equal(secretHash, emptySecretHash[:]) {
+		return errors.New("secret hash must not be SHA-256 of the empty preimage")
+	}
+	return nil
+}
 
 // NewSecret returns a cryptographically random preimage and its SHA-256 hash.
 func NewSecret() (secret, hash []byte, err error) {
@@ -39,12 +57,12 @@ func SHA256(b []byte) []byte {
 
 // BuildContract returns the atomic swap contract script.
 //
-// The layout is the well-established one decred/atomicswap popularised, kept
-// deliberately so any existing tool that understands that template can audit,
-// redeem or refund a contract this program produces.
+// The layout follows the decred/atomicswap P2SH HTLC template, with an upper
+// bound on preimage length instead of an exact-32 check so that Bitcoin accepts
+// every non-empty preimage go-zenon's HTLC Unlock accepts (len <= keyMaxSize):
 //
 //	OP_IF
-//	  OP_SIZE 32 OP_EQUALVERIFY
+//	  OP_SIZE 33 OP_LESSTHAN OP_VERIFY
 //	  OP_SHA256 <secretHash> OP_EQUALVERIFY
 //	  OP_DUP OP_HASH160 <pkhRedeem>
 //	OP_ELSE
@@ -56,6 +74,20 @@ func SHA256(b []byte) []byte {
 // pkhRedeem can spend by revealing the secret; pkhRefund can spend only after
 // locktime has passed.
 func BuildContract(pkhRefund, pkhRedeem []byte, locktime int64, secretHash []byte) ([]byte, error) {
+	if err := checkSecretHash(secretHash); err != nil {
+		return nil, err
+	}
+	return buildContract(pkhRefund, pkhRedeem, locktime, secretHash, false)
+}
+
+// buildLegacyExactContract builds the older exact-32 template (OP_SIZE 32
+// OP_EQUALVERIFY), kept only so ParseContract can canonically verify legacy
+// contracts already in localStorage or offline recovery files.
+func buildLegacyExactContract(pkhRefund, pkhRedeem []byte, locktime int64, secretHash []byte) ([]byte, error) {
+	return buildContract(pkhRefund, pkhRedeem, locktime, secretHash, true)
+}
+
+func buildContract(pkhRefund, pkhRedeem []byte, locktime int64, secretHash []byte, exactSize bool) ([]byte, error) {
 	if len(pkhRefund) != 20 {
 		return nil, fmt.Errorf("refund pubkey hash must be 20 bytes, got %d", len(pkhRefund))
 	}
@@ -73,8 +105,14 @@ func BuildContract(pkhRefund, pkhRedeem []byte, locktime int64, secretHash []byt
 	b.AddOp(txscript.OP_IF) // redeem path: requires the secret
 	{
 		b.AddOp(txscript.OP_SIZE)
-		b.AddInt64(SecretSize)
-		b.AddOp(txscript.OP_EQUALVERIFY)
+		if exactSize {
+			b.AddInt64(SecretSize)
+			b.AddOp(txscript.OP_EQUALVERIFY)
+		} else {
+			b.AddInt64(SecretSize + 1)
+			b.AddOp(txscript.OP_LESSTHAN)
+			b.AddOp(txscript.OP_VERIFY)
+		}
 
 		b.AddOp(txscript.OP_SHA256)
 		b.AddData(secretHash)
@@ -109,6 +147,9 @@ type ContractDetails struct {
 	PkhRefund  []byte
 	LockTime   int64
 	SecretSize int64
+	// ExactSecretSize is true for the legacy OP_SIZE 32 OP_EQUALVERIFY template
+	// and false for the bounded OP_SIZE 33 OP_LESSTHAN OP_VERIFY template.
+	ExactSecretSize bool
 }
 
 type scriptToken struct {
@@ -116,9 +157,30 @@ type scriptToken struct {
 	data []byte
 }
 
-// contractTemplate is the opcode at each position that is fixed, i.e. not a
-// parameter. Positions absent from the map hold pushed parameters.
-var contractTemplate = map[int]byte{
+// boundedContractTemplate is the current template: OP_SIZE 33 OP_LESSTHAN OP_VERIFY.
+var boundedContractTemplate = map[int]byte{
+	0:  txscript.OP_IF,
+	1:  txscript.OP_SIZE,
+	3:  txscript.OP_LESSTHAN,
+	4:  txscript.OP_VERIFY,
+	5:  txscript.OP_SHA256,
+	7:  txscript.OP_EQUALVERIFY,
+	8:  txscript.OP_DUP,
+	9:  txscript.OP_HASH160,
+	11: txscript.OP_ELSE,
+	13: txscript.OP_CHECKLOCKTIMEVERIFY,
+	14: txscript.OP_DROP,
+	15: txscript.OP_DUP,
+	16: txscript.OP_HASH160,
+	18: txscript.OP_ENDIF,
+	19: txscript.OP_EQUALVERIFY,
+	20: txscript.OP_CHECKSIG,
+}
+
+const boundedContractTemplateLen = 21
+
+// legacyContractTemplate is the older exact-32 template: OP_SIZE 32 OP_EQUALVERIFY.
+var legacyContractTemplate = map[int]byte{
 	0:  txscript.OP_IF,
 	1:  txscript.OP_SIZE,
 	3:  txscript.OP_EQUALVERIFY,
@@ -136,17 +198,17 @@ var contractTemplate = map[int]byte{
 	19: txscript.OP_CHECKSIG,
 }
 
-const contractTemplateLen = 20
+const legacyContractTemplateLen = 20
 
-// ParseContract validates that script matches the atomic swap template exactly
-// and extracts its parameters. Anything not matching the template is rejected
-// rather than best-effort parsed: a contract that is "close enough" is exactly
-// what an attacker constructs.
+// ParseContract validates that script matches either the bounded atomic swap
+// template (OP_SIZE 33 OP_LESSTHAN OP_VERIFY) or the legacy exact-32 template
+// (OP_SIZE 32 OP_EQUALVERIFY), canonically encoded, and extracts its parameters.
+// Anything not matching is rejected rather than best-effort parsed.
 func ParseContract(script []byte) (*ContractDetails, error) {
-	tokens := make([]scriptToken, 0, contractTemplateLen)
+	tokens := make([]scriptToken, 0, boundedContractTemplateLen)
 	tk := txscript.MakeScriptTokenizer(0, script)
 	for tk.Next() {
-		if len(tokens) == contractTemplateLen {
+		if len(tokens) == boundedContractTemplateLen {
 			return nil, errors.New("script is longer than the atomic swap template")
 		}
 		tokens = append(tokens, scriptToken{op: tk.Opcode(), data: tk.Data()})
@@ -154,34 +216,59 @@ func ParseContract(script []byte) (*ContractDetails, error) {
 	if err := tk.Err(); err != nil {
 		return nil, fmt.Errorf("malformed script: %w", err)
 	}
-	if len(tokens) != contractTemplateLen {
-		return nil, fmt.Errorf("script has %d elements, the atomic swap template has %d",
-			len(tokens), contractTemplateLen)
+
+	var (
+		exactSize bool
+		tmpl      map[int]byte
+		shift     int
+	)
+	switch len(tokens) {
+	case boundedContractTemplateLen:
+		exactSize = false
+		tmpl = boundedContractTemplate
+		shift = 1
+	case legacyContractTemplateLen:
+		exactSize = true
+		tmpl = legacyContractTemplate
+		shift = 0
+	default:
+		return nil, fmt.Errorf("script has %d elements, the atomic swap template has %d (or %d legacy)",
+			len(tokens), boundedContractTemplateLen, legacyContractTemplateLen)
 	}
-	for idx, op := range contractTemplate {
+	for idx, op := range tmpl {
 		if tokens[idx].op != op {
 			return nil, fmt.Errorf("script does not match the atomic swap template at element %d", idx)
 		}
 	}
 
-	secretSize, err := scriptNum(tokens[2], maxScriptNumLen)
+	sizeArg, err := scriptNum(tokens[2], maxScriptNumLen)
 	if err != nil {
 		return nil, fmt.Errorf("bad secret size: %w", err)
 	}
-	if secretSize != SecretSize {
-		return nil, fmt.Errorf("contract specifies secret size %d, this tool only handles %d",
-			secretSize, SecretSize)
+	var secretSize int64
+	if exactSize {
+		if sizeArg != SecretSize {
+			return nil, fmt.Errorf("contract specifies secret size %d, this tool only handles %d",
+				sizeArg, SecretSize)
+		}
+		secretSize = sizeArg
+	} else {
+		if sizeArg != SecretSize+1 {
+			return nil, fmt.Errorf("contract specifies secret upper bound <%d, this tool only handles <%d (at most %d bytes)",
+				sizeArg, SecretSize+1, SecretSize)
+		}
+		secretSize = SecretSize
 	}
 
-	secretHash := tokens[5].data
+	secretHash := tokens[5+shift].data
 	if len(secretHash) != sha256.Size {
 		return nil, fmt.Errorf("secret hash is %d bytes, want %d", len(secretHash), sha256.Size)
 	}
-	pkhRedeem := tokens[9].data
+	pkhRedeem := tokens[9+shift].data
 	if len(pkhRedeem) != 20 {
 		return nil, errors.New("redeem pubkey hash is not 20 bytes")
 	}
-	locktime, err := scriptNum(tokens[11], maxCLTVScriptNumLen)
+	locktime, err := scriptNum(tokens[11+shift], maxCLTVScriptNumLen)
 	if err != nil {
 		return nil, fmt.Errorf("bad locktime: %w", err)
 	}
@@ -191,7 +278,7 @@ func ParseContract(script []byte) (*ContractDetails, error) {
 	if err := validLockTime(locktime); err != nil {
 		return nil, fmt.Errorf("contract %w", err)
 	}
-	pkhRefund := tokens[16].data
+	pkhRefund := tokens[16+shift].data
 	if len(pkhRefund) != 20 {
 		return nil, errors.New("refund pubkey hash is not 20 bytes")
 	}
@@ -207,7 +294,7 @@ func ParseContract(script []byte) (*ContractDetails, error) {
 	// one way this program builds it, and anything but that byte string is
 	// refused: canonical is the only encoding whose spends this program has
 	// proven, and the only one it will audit.
-	canonical, err := BuildContract(pkhRefund, pkhRedeem, locktime, secretHash)
+	canonical, err := buildContract(pkhRefund, pkhRedeem, locktime, secretHash, exactSize)
 	if err != nil {
 		return nil, fmt.Errorf("rebuilding the contract from its terms: %w", err)
 	}
@@ -221,11 +308,12 @@ func ParseContract(script []byte) (*ContractDetails, error) {
 	}
 
 	return &ContractDetails{
-		SecretHash: secretHash,
-		PkhRedeem:  pkhRedeem,
-		PkhRefund:  pkhRefund,
-		LockTime:   locktime,
-		SecretSize: secretSize,
+		SecretHash:      secretHash,
+		PkhRedeem:       pkhRedeem,
+		PkhRefund:       pkhRefund,
+		LockTime:        locktime,
+		SecretSize:      secretSize,
+		ExactSecretSize: exactSize,
 	}, nil
 }
 
@@ -244,7 +332,14 @@ func RedeemSigScript(contract, sig, pubkey, secret []byte) ([]byte, error) {
 	b := txscript.NewScriptBuilder()
 	b.AddData(sig)
 	b.AddData(pubkey)
-	b.AddData(secret)
+	if len(secret) == 1 && secret[0] == 0x00 {
+		// btcd's AddData/AddFullData turn []byte{0} into OP_0, which pushes an
+		// empty slice rather than 0x00. Emit OP_DATA_1 0x00 directly, which is
+		// the minimal push for []byte{0x00} under StandardVerifyFlags.
+		b.AddOps([]byte{txscript.OP_DATA_1, 0x00})
+	} else {
+		b.AddData(secret)
+	}
 	b.AddInt64(1)
 	b.AddData(contract)
 	return b.Script()
@@ -262,18 +357,26 @@ func RefundSigScript(contract, sig, pubkey []byte) ([]byte, error) {
 	return b.Script()
 }
 
-// ExtractSecret scans every input's signature script for a data push that
-// hashes to secretHash. This recovers the secret from the counterparty's
-// on-chain redeem regardless of how they built their spending transaction.
+// ExtractSecret scans every input's signature script for a push that hashes to
+// secretHash. This recovers the secret from the counterparty's on-chain redeem
+// regardless of how they built their spending transaction, including 1-byte
+// secrets pushed minimally via OP_1..OP_16 or OP_1NEGATE (which
+// txscript.PushedData skips).
 func ExtractSecret(sigScripts [][]byte, secretHash []byte) ([]byte, error) {
 	for _, ss := range sigScripts {
-		pushes, err := txscript.PushedData(ss)
-		if err != nil {
-			continue
-		}
-		for _, push := range pushes {
-			if bytes.Equal(SHA256(push), secretHash) {
-				return push, nil
+		tk := txscript.MakeScriptTokenizer(0, ss)
+		for tk.Next() {
+			var push []byte
+			switch op := tk.Opcode(); {
+			case op == txscript.OP_1NEGATE:
+				push = []byte{0x81}
+			case op >= txscript.OP_1 && op <= txscript.OP_16:
+				push = []byte{byte(op - txscript.OP_1 + 1)}
+			default:
+				push = tk.Data()
+			}
+			if len(push) > 0 && len(push) <= SecretSize && bytes.Equal(SHA256(push), secretHash) {
+				return bytes.Clone(push), nil
 			}
 		}
 	}

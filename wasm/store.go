@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -382,12 +381,12 @@ func (sw *Swap) validate() error {
 	if !bytes.Equal(btcutil.Hash160(sw.Key.Pub), sw.Key.PKH) {
 		return errors.New("has a pubkey hash that is not the hash of its public key")
 	}
-	if len(sw.SecretHash) != 0 && len(sw.SecretHash) != sha256.Size {
-		return fmt.Errorf("has a %d-byte secret hash, want %d", len(sw.SecretHash), sha256.Size)
+	if len(sw.SecretHash) != 0 && len(sw.SecretHash) != 32 {
+		return fmt.Errorf("has a %d-byte secret hash, want 32", len(sw.SecretHash))
 	}
 	if len(sw.Secret) != 0 {
-		if len(sw.Secret) != SecretSize {
-			return fmt.Errorf("has a %d-byte secret, want %d", len(sw.Secret), SecretSize)
+		if len(sw.Secret) > SecretSize {
+			return fmt.Errorf("has a %d-byte secret, want at most %d", len(sw.Secret), SecretSize)
 		}
 		if len(sw.SecretHash) != 0 && !bytes.Equal(SHA256(sw.Secret), sw.SecretHash) {
 			return errors.New("has a secret that does not hash to its own secret hash")

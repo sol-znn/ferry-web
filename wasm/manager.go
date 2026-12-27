@@ -300,8 +300,11 @@ func (m *Manager) Create(p CreateParams) (*Swap, error) {
 			return nil, errors.New("participant needs the initiator's secret hash")
 		}
 		hash, err := hex.DecodeString(p.SecretHashHex)
-		if err != nil || len(hash) != 32 {
+		if err != nil {
 			return nil, errors.New("secretHashHex must be 32 bytes of hex")
+		}
+		if err := checkSecretHash(hash); err != nil {
+			return nil, err
 		}
 		sw.SecretHash = hash
 		sw.log("using initiator's secret hash %s", p.SecretHashHex)
@@ -425,6 +428,22 @@ func (m *Manager) AuditContract(id, contractHex string) (*Swap, error) {
 	details, err := ParseContract(contract)
 	if err != nil {
 		return nil, err
+	}
+	if err := checkSecretHash(details.SecretHash); err != nil {
+		return nil, fmt.Errorf("contract %w", err)
+	}
+	if details.ExactSecretSize && sw.Role == RoleParticipant {
+		if bytes.Equal(contract, sw.Contract) {
+			return nil, errors.New("this swap's Bitcoin contract requires an exact 32-byte preimage " +
+				"(OP_SIZE 32 OP_EQUALVERIFY), but Zenon's HTLC contract enforces keyMaxSize only as an " +
+				"upper bound and accepts shorter preimages. Do not lock ZNN against it; start a new " +
+				"swap with a contract that accepts preimages up to 32 bytes (OP_SIZE 33 OP_LESSTHAN OP_VERIFY)")
+		}
+		return nil, errors.New("this contract requires an exact 32-byte preimage (OP_SIZE 32 OP_EQUALVERIFY), " +
+			"but Zenon's HTLC contract enforces keyMaxSize only as an upper bound and accepts shorter preimages. " +
+			"An initiator could unlock your Zenon HTLC with a shorter secret that this Bitcoin contract rejects, " +
+			"then refund the Bitcoin after the locktime. Start a new swap with a contract that " +
+			"accepts preimages up to 32 bytes (OP_SIZE 33 OP_LESSTHAN OP_VERIFY)")
 	}
 	params, err := sw.Params()
 	if err != nil {
@@ -709,6 +728,11 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*Swap, error) {
 			sw.Zenon.UnlockSeen = true
 			sw.log("preimage recovered from the counterparty's Zenon unlock and checked against "+
 				"this swap's hash: %s", hex.EncodeToString(secret))
+		} else if errors.Is(ferr, znn.ErrPreimageTooLong) {
+			msg := fmt.Sprintf("WARNING: %v", ferr)
+			if !loggedOnce(sw, msg) {
+				sw.log("%s", msg)
+			}
 		} else if !loggedOnce(sw, noPreimageYetNote) {
 			// Once, not on every refresh: before they unlock, this failing is
 			// the normal state of the swap, not news.
@@ -931,8 +955,14 @@ func (m *Manager) SetSecret(id, secretHex string) (*Swap, error) {
 	if err != nil {
 		return nil, fmt.Errorf("secret must be hex: %w", err)
 	}
-	if len(secret) != SecretSize {
-		return nil, fmt.Errorf("secret must be %d bytes, got %d", SecretSize, len(secret))
+	if len(secret) == 0 || len(secret) > SecretSize {
+		return nil, fmt.Errorf("secret must be 1..%d bytes, got %d", SecretSize, len(secret))
+	}
+	if len(sw.Contract) > 0 && sw.Leg == LegReceive {
+		if details, perr := ParseContract(sw.Contract); perr == nil && details.ExactSecretSize && len(secret) != SecretSize {
+			return nil, fmt.Errorf("this swap's legacy Bitcoin contract requires an exact %d-byte secret, got %d",
+				SecretSize, len(secret))
+		}
 	}
 	if !bytes.Equal(SHA256(secret), sw.SecretHash) {
 		return nil, fmt.Errorf("that preimage hashes to %s, but this swap commits to %s",
@@ -1307,6 +1337,14 @@ func zenonVerifyParams(sw *Swap) znn.VerifyParams {
 		// is locked, which a counterparty satisfies by issuing their own token.
 		ExpectTokenStandard: sw.Zenon.AgreedToken(),
 	}
+	// When the counterparty is the initiator and unlocks OUR Zenon HTLC, its
+	// keyMaxSize must not exceed Bitcoin's 32-byte preimage ceiling (znn-cli
+	// hardcodes 255, which lets the initiator unlock with a >32-byte secret
+	// that Bitcoin rejects). An initiator-created HTLC is safe above 32 because
+	// Bitcoin's OP_SIZE < 33 already caps any secret revealed on Bitcoin.
+	if sw.SecretArrivesOnZenon() {
+		want.MaxKeyMaxSize = SecretSize
+	}
 	// Checking "recipient is me" against an HTLC this user created themselves
 	// would fail every time, and would skip the check that actually matters
 	// there: that it pays the counterparty.
@@ -1506,6 +1544,8 @@ func (m *Manager) VerifyZenon(ctx context.Context, id, htlcID string) (*Swap, *z
 					}
 					return sw, nil, fmt.Errorf("%s The preimage has been recovered and saved to "+
 						"this swap -- you can redeem the Bitcoin contract now.", fate.Explanation)
+				} else if errors.Is(ferr, znn.ErrPreimageTooLong) {
+					return nil, nil, fmt.Errorf("%w. %s %v", err, fate.Explanation, ferr)
 				}
 			}
 		}
@@ -1626,6 +1666,7 @@ func (m *Manager) FindZenonHtlc(ctx context.Context, id string) (*Swap, *znn.Htl
 
 	want := m.zenonExpectations(ctx, sw)
 	var rejected []string
+	var firstLiveID string
 	for _, c := range candidates {
 		info, gerr := client.GetHtlcByID(ctx, c.ID)
 		if gerr != nil {
@@ -1634,6 +1675,9 @@ func (m *Manager) FindZenonHtlc(ctx context.Context, id string) (*Swap, *znn.Htl
 			// user tell "already settled" from "wrong hash".
 			rejected = append(rejected, fmt.Sprintf("%s is no longer in the contract", c.ID))
 			continue
+		}
+		if firstLiveID == "" {
+			firstLiveID = c.ID
 		}
 		w := want
 		w.ExpectID = c.ID
@@ -1645,6 +1689,21 @@ func (m *Manager) FindZenonHtlc(ctx context.Context, id string) (*Swap, *znn.Htl
 		// here is deliberate: that is the one place that writes what an entry
 		// says onto the swap, and having two would be two chances to disagree.
 		return m.VerifyZenon(ctx, id, c.ID)
+	}
+
+	// If this side creates the Zenon HTLC and a live entry for this swap's
+	// hash already exists on-chain from our address, record it as unverified
+	// via VerifyZenon even though it failed checks: leaving HtlcID empty would
+	// let planCreate lock a second ZNN HTLC under the same hashlock, and
+	// recording it also keeps reclaim available after expiry.
+	if sw.ZenonHtlcIsOurs() && sw.Zenon.HtlcID == "" && firstLiveID != "" {
+		got, info, verr := m.VerifyZenon(ctx, id, firstLiveID)
+		if len(candidates) == 1 && got != nil {
+			return got, info, verr
+		}
+		return got, info, fmt.Errorf("found %d HTLC%s locked to this swap's hash from %s, and none of "+
+			"them matches the agreed terms -- %s",
+			len(candidates), plural(len(candidates)), creator, strings.Join(rejected, "; "))
 	}
 
 	return nil, nil, fmt.Errorf("found %d HTLC%s locked to this swap's hash from %s, and none of "+

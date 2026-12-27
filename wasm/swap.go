@@ -1,7 +1,6 @@
 package main
 
 import (
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -429,6 +428,11 @@ func (s *Swap) FundingCommitBlocker() string {
 	if !s.ZenonCreateWaitsOnBtc() {
 		return ""
 	}
+	if len(s.Contract) > 0 {
+		if details, err := ParseContract(s.Contract); err == nil && details.ExactSecretSize {
+			return "the Bitcoin contract requires an exact 32-byte preimage while Zenon accepts shorter ones; start a new swap with a bounded <=32-byte contract instead of locking ZNN here"
+		}
+	}
 	f := s.Funding
 	switch {
 	case f == nil:
@@ -745,8 +749,8 @@ func DecodeOffer(s string) (*Offer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("offer has a malformed secret hash: %w", err)
 	}
-	if len(h) != sha256.Size {
-		return nil, fmt.Errorf("offer's secret hash is %d bytes, want %d", len(h), sha256.Size)
+	if err := checkSecretHash(h); err != nil {
+		return nil, fmt.Errorf("offer's %w", err)
 	}
 	pkh, err := hex.DecodeString(o.PKH)
 	if err != nil {
