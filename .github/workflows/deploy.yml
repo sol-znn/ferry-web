@@ -50,18 +50,20 @@ jobs:
       PUBLISH: ${{ github.event.inputs.instance || 'prod' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           # wasm_exec.js is copied out of whichever Go is installed here and
           # must match the compiler that produced ferry.wasm beside it. Pinning
           # the toolchain pins both.
-          go-version: "1.27.2"
+          go-version: "1.27.5"
           cache-dependency-path: wasm/go.sum
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "24.22.0"
+          node-version: "24.24.0"
           cache: npm
           cache-dependency-path: ui/package-lock.json
 

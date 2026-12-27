@@ -7,16 +7,13 @@ CI also builds and smoke-tests both application instances.
 
 ## Vite development server security
 
-The declared minimum and committed Vite version are 7.3.7. This patch is listed
-as a fixed version for the conditional development-server issues described in
-[GHSA-rq7h-c2jc-7f22](https://github.com/vitejs/vite/security/advisories/GHSA-rq7h-c2jc-7f22),
-[GHSA-9jrq-w75r-8gcw](https://github.com/vitejs/vite/security/advisories/GHSA-9jrq-w75r-8gcw)
-and [GHSA-587h-7wmj-h5pm](https://github.com/vitejs/launch-editor/security/advisories/GHSA-587h-7wmj-h5pm).
-The Node engine range is unchanged. The lockfile also records optional bundled
-WASI metadata under the unchanged Tailwind Oxide package. These records do not
-upgrade another existing dependency. Re-run the locked install, audits, browser
-fixtures and both builds whenever this dependency tree changes. These upstream
-advisories do not establish an incident in the deployed static site.
+Use Vite 7.3.8 or a later compatible patch. Keep the development server
+on loopback. See [the Vite advisory](https://github.com/advisories/GHSA-p4f5-76q4-ffq7)
+for the affected versions and deployment conditions.
+
+The lockfile also tracks compatible updates to the lint toolchain. Its ESLint
+and TypeScript ESLint packages accept the patched minimatch major without
+an override. Run the Vue and TypeScript lint fixtures after changes.
 
 ## Solana RPC compatibility
 
@@ -30,6 +27,10 @@ dependency paths reported by GHSA-528h-pc64-c93x, GHSA-hqr4-qq8f-hg3x,
 GHSA-mjw6-4jj6-33hc and GHSA-w5hq-g745-h8pq rather than suppressing their
 audit results. Any remaining `uuid` dependency is separately locked to a
 version outside that advisory's affected range.
+
+The two ws dependency paths use separate supported major versions.
+Keep both outside the [affected ranges](https://github.com/advisories/GHSA-37g9-w4hg-h9qr)
+when refreshing the lockfile.
 
 The upstream [4.3.0 to 5.0.0 changes](https://github.com/tedeh/jayson/compare/v4.3.0...v5.0.0)
 replace browser request-ID generation with native Web Crypto. The incompatible

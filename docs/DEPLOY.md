@@ -10,7 +10,7 @@ npm run build                 # → ../dist       production
 npm run build:dev             # → ../dist-dev   development
 ```
 
-CI pins **Go 1.27.2** and **Node 24.22.0**. Use those versions on PATH to
+CI pins **Go 1.27.5** and **Node 24.24.0**. Use those versions on PATH to
 reproduce its builds; the build copies the matching Go runtime shim.
 
 ## The two instances
