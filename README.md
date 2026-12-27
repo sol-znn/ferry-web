@@ -263,25 +263,35 @@ The order depends on who initiated the swap (who holds the secret):
 
 ### Receiving BTC, sending ZNN
 
-1. Decode their offer and create your swap. If you initiate, Ferry generates the
-   secret; otherwise use the hash from the offer.
-2. Send them your pubkey hash. They build and fund the contract.
+The order depends on who initiated the swap:
+
+**If you initiate (your Zenon HTLC is the long leg):**
+
+1. Create the swap — Ferry generates the secret — send them your `swapoffer1:`
+   string and pubkey hash, and audit the Bitcoin contract they build.
+2. Create your Zenon HTLC **first** (with the Syrius extension, or the printed
+   `znn-cli` command when the expiry is 24h or less). The participant will
+   verify your HTLC before funding Bitcoin.
+3. Once their Bitcoin funding arrives and confirms, redeem the BTC with your
+   secret.
+
+**If the other side initiates (their Bitcoin contract is the long leg):**
+
+1. Decode their `swapoffer1:` string and create your swap using their hash.
+2. Send them your pubkey hash. They build and fund the Bitcoin contract.
 3. Paste their contract hex and **audit** it. Ferry refuses it unless it is
    genuinely redeemable by your key, its locktime sits on the correct side of
    your Zenon leg, _and_ it is the canonical encoding of the template — the
    same terms written with a longer push opcode than they need would leave you
    a redeem that standard policy refuses while their refund still works. This
    check reaches no node — it works entirely offline.
-4. Create your Zenon HTLC. With the Syrius extension that is a button; without
-   it, switch on **Show CLI commands** at the foot of the card for the `znn-cli`
-   line, already carrying `hashType 1` and the expiry Ferry computed from the
-   audited locktime. The commands are off by default now that they are one of
-   two ways rather than the only one.
-5. If you hold the secret, redeem the BTC with it once the contract is funded.
-   If you do not, they unlock your Zenon HTLC — which deletes the entry, so the
-   preimage cannot be read off it afterwards. Ferry finds the transaction that
-   removed it and reads the preimage out of that instead; the field to paste one
-   in by hand is still there for when that search comes up empty.
+4. Wait for their Bitcoin funding to confirm, then create your Zenon HTLC using
+   the Syrius wallet button at the expiry Ferry computed from the audited
+   locktime.
+5. They unlock your Zenon HTLC — which deletes the entry, so the preimage cannot
+   be read off it afterwards. Ferry finds the transaction that removed it and
+   reads the preimage out of that instead (the field to paste one in by hand is
+   still there for when that search comes up empty), and then you redeem the BTC.
 
 ---
 

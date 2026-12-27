@@ -272,9 +272,15 @@ func handleFundingCheck(ctx context.Context, a *API, body []byte) (any, error) {
 // Bitcoin is the participant's leg (!BitcoinLegIsInitiators) it re-reads and
 // re-verifies the initiator's Zenon HTLC against the configured Zenon node so
 // a stale stored verdict cannot authorize funding an expired or reclaimed HTLC.
+type btcFundingCheckReq struct {
+	ID          string   `json:"id"`
+	AllowResend bool     `json:"allowResend,omitempty"`
+	Settings    Settings `json:"settings"`
+}
+
 func handleBtcFundingCheck(ctx context.Context, a *API, body []byte) (any, error) {
-	var req fundingCheckReq
-	mgr, err := withManager(a, body, &req, func(r *fundingCheckReq) Settings { return r.Settings })
+	var req btcFundingCheckReq
+	mgr, err := withManager(a, body, &req, func(r *btcFundingCheckReq) Settings { return r.Settings })
 	if err != nil {
 		return nil, err
 	}
@@ -291,6 +297,11 @@ func handleBtcFundingCheck(ctx context.Context, a *API, body []byte) (any, error
 	if sw.Funding != nil {
 		return nil, errors.New("this contract is already funded")
 	}
+	if sw.FundingBroadcast != nil && !req.AllowResend {
+		return nil, fmt.Errorf("a payment (%s) was already broadcast for this swap; do not send a "+
+			"second payment unless you have confirmed it is not in a mempool and explicitly "+
+			"confirm resending", sw.FundingBroadcast.TxID)
+	}
 	if sw.Network != mgr.Network {
 		return nil, fmt.Errorf("this swap is on %s, but the app is set to %s", sw.Network, mgr.Network)
 	}
@@ -300,13 +311,15 @@ func handleBtcFundingCheck(ctx context.Context, a *API, body []byte) (any, error
 	if !sw.BitcoinLegIsInitiators() {
 		verifiedSw, _, verr := mgr.VerifyZenon(ctx, sw.ID, sw.Zenon.HtlcID)
 		if verr != nil {
-			// If the HTLC is gone from the contract (e.g. reclaimed by the
-			// counterparty while the tab was closed), withdraw the stale stored
-			// verdict immediately so the card stops displaying the payment
-			// address too.
-			if verifiedSw == nil && strings.Contains(strings.ToLower(verr.Error()), "data non existent") {
+			// If GetHtlcByID failed (verifiedSw == nil), withdraw the stale
+			// Verified flag so the card stops showing the payment address too.
+			// Distinguish an entry that existed on-chain and is now gone
+			// (reclaimed/unlocked -> VerifyPending=false) from a node that is
+			// lagging or unreachable (VerifyPending=true so auto-refresh retries).
+			if verifiedSw == nil && mgr.Znn != nil {
+				fate := mgr.Znn.WhatHappenedTo(ctx, sw.Zenon.HtlcID)
 				sw.Zenon.Verified = false
-				sw.Zenon.VerifyPending = false
+				sw.Zenon.VerifyPending = !fate.Existed
 				sw.Zenon.VerifyError = verr.Error()
 				sw.log("withdrew Zenon verification before funding: %v", verr)
 				_ = a.Store.Save(sw)

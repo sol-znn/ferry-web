@@ -698,12 +698,20 @@ async function fundWithWallet() {
   if (!props.swap.contractAddr) return
   busy.value = true
   try {
-    // Sign-time gate: checks the Bitcoin timelock live and, when Bitcoin is the
-    // participant's leg, re-reads and re-verifies the initiator's Zenon HTLC
-    // right now before opening UniSat so a stale stored verdict cannot fund an
-    // expired or reclaimed HTLC.
-    await api.btcFundingCheck(props.swap.id, settings.value)
-    const txid = await wallet.send(props.swap.contractAddr, props.swap.amountSats)
+    // Sign-time gate: checks the Bitcoin timelock live, refuses duplicate
+    // sends unless resend was confirmed, and when Bitcoin is the participant's
+    // leg, re-reads and re-verifies the initiator's Zenon HTLC right now before
+    // opening UniSat. Pay the address and amount returned by the checked swap
+    // rather than potentially stale component props.
+    const check = await api.btcFundingCheck(props.swap.id, settings.value, {
+      allowResend: fundAgain.value,
+    })
+    const targetAddr = check.swap.contractAddr
+    const targetSats = check.swap.amountSats
+    if (!targetAddr || !targetSats) {
+      throw new Error('The checked swap is missing its contract address or amount.')
+    }
+    const txid = await wallet.send(targetAddr, targetSats)
     funding.value = txid
     fundAgain.value = false
     // Written down before anything else is attempted, and on the swap rather
@@ -769,53 +777,14 @@ function sent(type: HandoffType, value: string | undefined): boolean {
 const autoOn = computed(() => autoMode.isOn(props.swap.id))
 const autoHalted = computed(() => autoMode.reason(props.swap.id))
 
-/**
- * Whether autopilot (and the manual funding section) may fund yet.
- *
- * The initiator's leg has the longer timelock and MUST be locked and verified
- * first: funding a participant Bitcoin contract before the initiator's Zenon
- * HTLC exists and passes verification hands the initiator the Bitcoin
- * immediately because they already hold the secret that opens the redeem
- * branch. Driven by Go (Swap.BtcFundingBlockerAt), which also enforces the
- * contract's own timelock margin and Zenon HTLC remaining life.
- */
-const autoMayFund = computed(() => canFundBtc.value)
-
-/**
- * Take the outstanding step, if autopilot is armed and there is one to take.
- * Two steps live here; the Zenon ones drive themselves from inside ZenonWallet,
- * where the wallet checks already are.
- *
- * Funding runs only through the same function the button calls -- which records
- * the broadcast before anything else can fail, precisely so a second payment
- * cannot be sent to a contract that spends one output -- and it opens UniSat,
- * which asks. Autopilot gets the amount and the address right; the wallet still
- * gets the last word.
- *
- * Redeeming is the safe one and, oddly, the one most often left undone: signed
- * in this page with the swap's own key, no wallet at all, paying an address the
- * user chose at creation. A swap sitting redeemable-but-not-redeemed is money
- * waiting on somebody to notice a button.
- *
- * It waits for a confirmation, though. A redeem PUBLISHES the preimage, and
- * against a funding still in a mempool that is a trade the other side can undo
- * for free: they replace the payment, keep their Bitcoin, and hold the secret
- * that opens the Zenon leg. One block makes that expensive rather than free. The
- * button beside it stays live and unconditional -- somebody watching a specific
- * swap may have a reason to accept that risk.
- *
- * The amount is not left to judgement the same way. A confirmed payment that is
- * SHORT of what was agreed is not a redeem waiting to happen: revealing the
- * initiator's secret against it hands the counterparty the full Zenon leg for a
- * payment they chose the size of. That gate is canRedeem's, so it holds here
- * and on the button alike, and the engine refuses even if neither did.
- *
- * Refunding is deliberately absent -- see the note in useAutoMode.
- */
+// Autopilot and the manual funding section share canFundBtc (driven by Go's
+// Swap.BtcFundingBlockerAt), which blocks funding whenever the contract's
+// timelock is past/near expiry or, on a participant's Bitcoin leg, until the
+// initiator's Zenon HTLC exists, is verified, and has safe remaining life.
 async function autoStep() {
   if (!autoOn.value || busy.value || networkMismatch.value) return
 
-  if (needsFunding.value && !fundingSent.value && wallet.connected.value && autoMayFund.value) {
+  if (canFundBtc.value && !fundingSent.value && wallet.connected.value) {
     if (!autoMode.claim(props.swap.id, 'fund')) return
     await fundWithWallet()
     if (error.value) autoMode.halt(props.swap.id, error.value)
@@ -962,7 +931,13 @@ async function downloadRecovery() {
            because ten rows of hex on every card is what made this hard to read. -->
       <DataList dense>
         <DataRow v-if="swap.contractAddr" label="contract">
-          <Address :address="swap.contractAddr" :start="10" :end="8" wrap />
+          <span
+            v-if="needsFunding && !canFundBtc && !fundingSent"
+            class="text-xs text-muted-foreground"
+          >
+            withheld until safe to fund
+          </span>
+          <Address v-else :address="swap.contractAddr" :start="10" :end="8" wrap />
         </DataRow>
         <DataRow v-if="swap.funding" label="funded with">
           <span class="font-mono text-xs">{{ sats(swap.funding.value) }}</span>

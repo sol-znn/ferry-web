@@ -584,8 +584,9 @@ because it is slow.
 
 Do it on **signet**, where waiting out a 48-hour locktime costs nothing but time.
 Use a short timelock: set the Bitcoin timelock field explicitly rather than
-`auto` — 2 hours is enough to test the mechanism, and `lockHours` accepts
-anything from 1 upward.
+`auto` — 3 hours as participant (or 5 hours as initiator) is the shortest
+fundable timelock, because Ferry blocks funding a contract whose locktime is
+under the minimum safety margin.
 
 1. Create a swap, fund the contract, download the recovery file, and then **have
    the counterparty do nothing at all.**

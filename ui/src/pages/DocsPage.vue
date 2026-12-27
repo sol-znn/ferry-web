@@ -455,31 +455,54 @@ const linkClass = 'text-primary underline-offset-4 hover:underline'
             <CardHeader class="pb-2">
               <CardTitle class="text-sm">Receiving BTC, sending ZNN</CardTitle>
             </CardHeader>
-            <CardContent>
-              <ol class="grid list-decimal gap-2 pl-4 text-sm marker:text-muted-foreground">
-                <li>
-                  Decode their offer and create your swap. The terms it carries are locked — edit
-                  one and Ferry refuses, because two records that disagree are two different swaps
-                  and nothing on either chain would catch it.
-                </li>
-                <li>Send them your pubkey hash. They build and fund the contract.</li>
-                <li>
-                  Paste their contract hex and <strong>audit</strong> it. Ferry refuses it unless it
-                  is genuinely redeemable by your key <em>and</em> its locktime sits on the correct
-                  side of your Zenon leg. This check reaches no node — it works entirely offline.
-                </li>
-                <li>
-                  Create your Zenon HTLC — a button with the Syrius extension, or the printed
-                  command without it. Either way the expiry is the one Ferry computed from the
-                  locktime it just audited.
-                </li>
-                <li>
-                  If you hold the secret, redeem the BTC with it once the contract is funded. If you
-                  do not, they unlock your Zenon HTLC first: copy the revealed preimage into the
-                  card — unlocking deletes the entry, so Ferry cannot read it back — and then
-                  redeem.
-                </li>
-              </ol>
+            <CardContent class="grid gap-3">
+              <div class="grid gap-1.5">
+                <p class="text-xs font-semibold text-muted-foreground">
+                  If you started the swap (you are the initiator)
+                </p>
+                <ol class="grid list-decimal gap-2 pl-4 text-sm marker:text-muted-foreground">
+                  <li>
+                    Create the swap (Ferry generates the secret), send them your
+                    <span class="font-mono text-xs">swapoffer1:</span> string and pubkey hash, and
+                    <strong>audit</strong> the Bitcoin contract they build.
+                  </li>
+                  <li>
+                    <strong>Create your Zenon HTLC first</strong> — the participant will verify it
+                    before paying Bitcoin.
+                  </li>
+                  <li>
+                    Once their Bitcoin funding arrives and confirms, redeem the BTC with your
+                    secret.
+                  </li>
+                </ol>
+              </div>
+              <div class="grid gap-1.5 border-t border-border pt-3">
+                <p class="text-xs font-semibold text-muted-foreground">
+                  If they started the swap (you are the participant)
+                </p>
+                <ol class="grid list-decimal gap-2 pl-4 text-sm marker:text-muted-foreground">
+                  <li>
+                    Decode their offer and create your swap. The terms it carries are locked — edit
+                    one and Ferry refuses, because two records that disagree are two different swaps
+                    and nothing on either chain would catch it.
+                  </li>
+                  <li>Send them your pubkey hash. They build and fund the Bitcoin contract.</li>
+                  <li>
+                    Paste their contract hex and <strong>audit</strong> it. Ferry refuses it unless
+                    it is genuinely redeemable by your key <em>and</em> its locktime sits on the
+                    correct side of your Zenon leg. This check reaches no node — it works entirely
+                    offline.
+                  </li>
+                  <li>
+                    Once their Bitcoin funding confirms, create your Zenon HTLC with the Syrius
+                    wallet button at the expiry Ferry computed from the locktime it just audited.
+                  </li>
+                  <li>
+                    They unlock your Zenon HTLC first: Ferry extracts the revealed preimage from
+                    Zenon automatically (or you can paste it in) and then you redeem the BTC.
+                  </li>
+                </ol>
+              </div>
             </CardContent>
           </Card>
         </div>

@@ -83,6 +83,9 @@ export function nextStep(sw: Swap): string {
   if (sw.state === 'refunded') return sw.archived ? 'Refunded' : 'Refunded — archive it'
   if (!sw.funding) {
     if (sw.leg === 'send') {
+      if (sw.fundingBroadcast) {
+        return 'Payment broadcast — waiting for a Bitcoin node to list it'
+      }
       if (
         sw.btcFundingBlockerReason === 'btc_expired' ||
         sw.btcFundingBlockerReason === 'btc_near_expiry'
@@ -105,6 +108,16 @@ export function nextStep(sw: Swap): string {
         }
       }
       return 'Fund the contract'
+    }
+    if (!sw.btcLegIsInitiators) {
+      // Zenon initiated, we receive BTC and send ZNN: our Zenon HTLC goes
+      // first, before the participant will fund Bitcoin.
+      if (!sw.zenon?.htlcId) return 'Create your Zenon HTLC'
+      if (!sw.zenon.verified) {
+        return sw.zenon.verifyPending
+          ? 'Waiting for your Zenon HTLC to verify'
+          : 'Your Zenon HTLC has not passed verification'
+      }
     }
     return 'Waiting for them to fund it'
   }
@@ -141,7 +154,14 @@ export function waitingOnThem(sw: Swap): boolean {
   if (!sw.contractAddr) return sw.leg === 'send'
   if (sw.state === 'redeemed' || sw.state === 'refunded') return false
   if (!sw.funding) {
-    if (sw.leg === 'receive') return true
+    if (sw.leg === 'receive') {
+      if (!sw.btcLegIsInitiators) {
+        if (!sw.zenon?.htlcId) return false
+        if (!sw.zenon.verified) return Boolean(sw.zenon.verifyPending)
+      }
+      return true
+    }
+    if (sw.fundingBroadcast) return true
     if (
       sw.btcFundingBlockerReason === 'btc_expired' ||
       sw.btcFundingBlockerReason === 'btc_near_expiry'

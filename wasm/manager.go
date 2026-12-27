@@ -316,8 +316,19 @@ func (m *Manager) Create(p CreateParams) (*Swap, error) {
 	if hours <= 0 {
 		hours = btcLegHours(sw)
 	}
-	if hours < 1 || hours > maxLockHours {
-		return nil, fmt.Errorf("lockHours must be between 1 and %d", maxLockHours)
+	minHours := 1
+	if sw.Leg == LegSend {
+		// Refuse creating a send-leg contract whose locktime would already be
+		// below BtcFundingBlockerAt's minimum fundable margin (>2h participant,
+		// >4h initiator) the moment it is built.
+		if sw.BitcoinLegIsInitiators() {
+			minHours = int((MinLegGap+MinLegRemaining)/time.Hour) + 1
+		} else {
+			minHours = int(MinLegRemaining/time.Hour) + 1
+		}
+	}
+	if hours < minHours || hours > maxLockHours {
+		return nil, fmt.Errorf("lockHours must be between %d and %d", minHours, maxLockHours)
 	}
 	sw.LockTime = now.Add(time.Duration(hours) * time.Hour).Unix()
 	if err := validLockTime(sw.LockTime); err != nil {

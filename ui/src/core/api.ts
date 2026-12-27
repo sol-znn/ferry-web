@@ -137,8 +137,12 @@ export const api = {
    * re-reads and re-verifies the initiator's Zenon HTLC live right now so a
    * stale stored verdict cannot authorize funding an expired or reclaimed HTLC.
    */
-  btcFundingCheck: (id: string, settings: Settings) =>
-    wasmCall<{ok: true; swap: Swap}>('btcFundingCheck', {id, settings}),
+  btcFundingCheck: (id: string, settings: Settings, opts?: {allowResend?: boolean}) =>
+    wasmCall<{ok: true; swap: Swap}>('btcFundingCheck', {
+      id,
+      ...(opts?.allowResend ? {allowResend: true} : {}),
+      settings,
+    }),
 
   /**
    * Record what the wallet published, and check it.
