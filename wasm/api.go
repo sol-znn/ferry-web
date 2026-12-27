@@ -313,13 +313,14 @@ func handleBtcFundingCheck(ctx context.Context, a *API, body []byte) (any, error
 		if verr != nil {
 			// If GetHtlcByID failed (verifiedSw == nil), withdraw the stale
 			// Verified flag so the card stops showing the payment address too.
-			// Distinguish an entry that existed on-chain and is now gone
-			// (reclaimed/unlocked -> VerifyPending=false) from a node that is
-			// lagging or unreachable (VerifyPending=true so auto-refresh retries).
+			// Set VerifyPending=false ONLY when the node authoritatively
+			// answered that the entry does not exist AND the create tx existed
+			// on-chain (reclaimed/unlocked); HTTP 503/429, transport failures,
+			// or lagging nodes keep VerifyPending=true so auto-refresh retries.
 			if verifiedSw == nil && mgr.Znn != nil {
-				fate := mgr.Znn.WhatHappenedTo(ctx, sw.Zenon.HtlcID)
+				permanent := znn.IsNotFound(verr) && mgr.Znn.WhatHappenedTo(ctx, sw.Zenon.HtlcID).Existed
 				sw.Zenon.Verified = false
-				sw.Zenon.VerifyPending = !fate.Existed
+				sw.Zenon.VerifyPending = !permanent
 				sw.Zenon.VerifyError = verr.Error()
 				sw.log("withdrew Zenon verification before funding: %v", verr)
 				_ = a.Store.Save(sw)

@@ -317,18 +317,21 @@ func (m *Manager) Create(p CreateParams) (*Swap, error) {
 		hours = btcLegHours(sw)
 	}
 	minHours := 1
+	var minReason string
 	if sw.Leg == LegSend {
 		// Refuse creating a send-leg contract whose locktime would already be
 		// below BtcFundingBlockerAt's minimum fundable margin (>2h participant,
 		// >4h initiator) the moment it is built.
 		if sw.BitcoinLegIsInitiators() {
 			minHours = int((MinLegGap+MinLegRemaining)/time.Hour) + 1
+			minReason = fmt.Sprintf(" (initiator send-leg contracts must exceed %s to remain fundable)", MinLegGap+MinLegRemaining)
 		} else {
 			minHours = int(MinLegRemaining/time.Hour) + 1
+			minReason = fmt.Sprintf(" (participant send-leg contracts must exceed %s to remain fundable)", MinLegRemaining)
 		}
 	}
 	if hours < minHours || hours > maxLockHours {
-		return nil, fmt.Errorf("lockHours must be between %d and %d", minHours, maxLockHours)
+		return nil, fmt.Errorf("lockHours must be between %d and %d%s", minHours, maxLockHours, minReason)
 	}
 	sw.LockTime = now.Add(time.Duration(hours) * time.Hour).Unix()
 	if err := validLockTime(sw.LockTime); err != nil {
@@ -1518,6 +1521,12 @@ func (m *Manager) VerifyZenon(ctx context.Context, id, htlcID string) (*Swap, *z
 	}
 	info, err := client.GetHtlcByID(ctx, htlcID)
 	if err != nil {
+		// Only classify a missing entry with WhatHappenedTo when the node
+		// authoritatively answered that the entry does not exist; HTTP 503/429
+		// or transport failures must not be reported as "no longer in the contract".
+		if !znn.IsNotFound(err) {
+			return nil, nil, err
+		}
 		// "data non existent" is two opposite pieces of news wearing one error.
 		// The contract deletes an entry when it is unlocked or reclaimed, so a
 		// missing id means either that it was never there, or that the swap

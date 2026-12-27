@@ -476,7 +476,7 @@ func (s *Swap) FundingCommitted() bool { return s.FundingCommitBlocker() == "" }
 //     until the initiator's Zenon HTLC exists, is verified, has at least
 //     MinLegRemaining left, and outlives the Bitcoin locktime by MinLegGap.
 func (s *Swap) BtcFundingBlockerAt(now time.Time) (reason, detail string) {
-	if s.Leg != LegSend || s.ContractAddr == "" || s.Funding != nil {
+	if s.Leg != LegSend || s.ContractAddr == "" || (s.Funding != nil && !s.FundingShort()) {
 		return "", ""
 	}
 	if s.State == StateRedeemed || s.State == StateRefunded {

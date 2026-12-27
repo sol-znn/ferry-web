@@ -775,6 +775,8 @@ func TestBtcFundingBlockerAndLiveCheck(t *testing.T) {
 	now := time.Now().Unix()
 
 	htlcLive := true
+	htlcHTTP503 := false
+	delayGetByID := false
 	htlcExp := now + 30*3600
 	htlcAmt := "1000000000"
 	htlcExistedInLedger := true
@@ -790,6 +792,13 @@ func TestBtcFundingBlockerAndLiveCheck(t *testing.T) {
 		}
 		switch req.Method {
 		case "embedded.htlc.getById":
+			if delayGetByID {
+				time.Sleep(1500 * time.Millisecond)
+			}
+			if htlcHTTP503 {
+				http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+				return
+			}
 			if !htlcLive {
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(map[string]any{
@@ -914,6 +923,25 @@ func TestBtcFundingBlockerAndLiveCheck(t *testing.T) {
 			reloadedLag.Zenon.Verified, reloadedLag.Zenon.VerifyPending)
 	}
 
+	// A transient HTTP 503 on getById (while the create tx exists in the ledger)
+	// must NOT be classified as "no longer in the contract": it withdraws
+	// Verified and keeps VerifyPending=true so auto-refresh retries.
+	sw503 := mkPart("bb0100000000003c", lockOK, zVer)
+	htlcLive = true
+	htlcExistedInLedger = true
+	htlcHTTP503 = true
+	if _, err := checkReq(sw503.ID, node.URL); err == nil {
+		t.Fatal("btcFundingCheck allowed funding on HTTP 503")
+	} else if strings.Contains(err.Error(), "no longer in the contract") {
+		t.Fatalf("HTTP 503 was misreported as reclaimed/unlocked: %v", err)
+	}
+	reloaded503, _ := a.Store.Load(sw503.ID)
+	if reloaded503.Zenon.Verified || !reloaded503.Zenon.VerifyPending {
+		t.Fatalf("HTTP 503 left verified=%v pending=%v, want false/true",
+			reloaded503.Zenon.Verified, reloaded503.Zenon.VerifyPending)
+	}
+	htlcHTTP503 = false
+
 	// 4. Live mismatch when stored record looks completely healthy (stored
 	// ExpirationTime = now+30h, Verified=true), but LIVE node reports short
 	// amount -> passes static check and is caught by live VerifyZenon!
@@ -999,6 +1027,50 @@ func TestBtcFundingBlockerAndLiveCheck(t *testing.T) {
 	if _, _, verr := m.VerifyZenon(t.Context(), swPastBcast.ID, htlcID); verr != nil {
 		t.Fatalf("RejectReason wrongly blocked already-broadcast expired participant swap: %v", verr)
 	}
+
+	// 5b. Unfunded participant contract whose Bitcoin LockTime is still in the
+	// future but < MinLegRemaining (<2h): RejectReason must also refuse it
+	// cleanly when unfunded, and allow VerifyZenon once funded.
+	htlcExp = now + 4*3600
+	lockNearFuture := now + 1800
+	swNearFuture := mkPart("bb0100000000005d", lockNearFuture, baseZ)
+	if _, _, verr := m.VerifyZenon(t.Context(), swNearFuture.ID, htlcID); verr == nil {
+		t.Fatal("VerifyZenon accepted HTLC for unfunded participant contract with <2h BTC locktime")
+	} else if znn.CheckIncomplete(verr) {
+		t.Fatalf("VerifyZenon marked <2h-BTC refusal as incomplete/pending: %v", verr)
+	}
+	swNearFutureFunded := mkPart("bb0100000000005e", lockNearFuture, baseZ)
+	swNearFutureFunded.Funding = &FundingOutput{TxID: strings.Repeat("46", 32), Vout: 0, Value: 400_000, Confirmed: true}
+	_ = a.Store.Save(swNearFutureFunded)
+	if _, _, verr := m.VerifyZenon(t.Context(), swNearFutureFunded.ID, htlcID); verr != nil {
+		t.Fatalf("RejectReason wrongly blocked already-funded <2h participant swap: %v", verr)
+	}
+
+	// 5c. A dust payment (< agreed amount) sent to the contract must NOT clear
+	// BtcFundingBlockerAt, so the card continues withholding the address and
+	// never invites topping up before the Zenon HTLC is verified.
+	swDust := mkPart("bb0100000000005f", lockOK, baseZ)
+	swDust.Funding = &FundingOutput{TxID: strings.Repeat("47", 32), Vout: 0, Value: 546, Confirmed: true}
+	if r, _ := swDust.BtcFundingBlockerAt(time.Unix(now, 0)); r != "zenon_missing" {
+		t.Fatalf("dust-funded swap cleared funding blocker: got %q, want zenon_missing", r)
+	}
+
+	// 5d. Post-VerifyZenon BtcFundingBlockerAt gate: contract locktime passes
+	// the initial check right at the 2h boundary, VerifyZenon succeeds after a
+	// slow RPC round-trip, and the second BtcFundingBlockerAt check catches
+	// that the locktime crossed under 2h during the call.
+	edgeLock := time.Now().Unix() + int64(MinLegRemaining/time.Second) + 1
+	htlcExp = edgeLock + 4*3600
+	zEdge := baseZ
+	zEdge.HtlcID = htlcID
+	zEdge.Verified = true
+	zEdge.ExpirationTime = htlcExp
+	swPostCheck := mkPart("bb01000000000059", edgeLock, zEdge)
+	delayGetByID = true
+	if _, err := checkReq(swPostCheck.ID, node.URL); err == nil || !strings.Contains(err.Error(), "minimum needed") {
+		t.Fatalf("post-VerifyZenon blocker check did not catch locktime crossing under 2h: %v", err)
+	}
+	delayGetByID = false
 
 	// 6. Participant with valid locktime and live valid Zenon HTLC -> passes,
 	// unless network mismatches, already funded, or already broadcast without AllowResend.

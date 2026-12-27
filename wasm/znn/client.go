@@ -154,6 +154,10 @@ func (c *Client) call(ctx context.Context, method string, params []any, out any)
 		return fmt.Errorf("zenon rpc %s: bad response: %w", method, err)
 	}
 	if rr.Error != nil {
+		if strings.Contains(strings.ToLower(rr.Error.Message), "data non existent") {
+			return fmt.Errorf("zenon rpc %s: %w (%s, code %d)",
+				method, ErrNoResult, rr.Error.Message, rr.Error.Code)
+		}
 		return fmt.Errorf("zenon rpc %s: %s (code %d)", method, rr.Error.Message, rr.Error.Code)
 	}
 	if out == nil {
@@ -240,6 +244,13 @@ func (h *HtlcInfo) HashLockHex() string {
 		return ""
 	}
 	return hex.EncodeToString(b)
+}
+
+// IsNotFound reports whether a Zenon RPC error means the node authoritatively
+// answered that the requested entry does not exist (as opposed to an HTTP,
+// timeout, or transport failure).
+func IsNotFound(err error) bool {
+	return errors.Is(err, ErrNoResult)
 }
 
 // GetHtlcByID fetches one HTLC entry by its id.
