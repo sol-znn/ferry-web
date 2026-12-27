@@ -390,6 +390,15 @@ type VerifyParams struct {
 	// built yet). Treated as an incomplete check rather than a silent pass, so
 	// VerifyPending stays true until the contract exists and verification runs.
 	OrderingUncheckable string
+	// ChainUncheckable, when non-empty, says why the node's chain identity
+	// (frontier momentum or genesis anchor hash) could not be read. Counted as
+	// incomplete so a transient RPC outage leaves the verdict pending rather
+	// than silently marking an unbound HTLC verified.
+	ChainUncheckable string
+	// ChainMismatch, when non-empty, reports that the node serves the wrong
+	// Zenon chain for this swap's network (for example, a non-mainnet Zenon
+	// chain on a mainnet swap). This is a hard refusal, not incomplete.
+	ChainMismatch string
 }
 
 // incompleteCheck marks a refusal in which every problem was a check that could
@@ -499,6 +508,13 @@ func (c *Client) Verify(info *HtlcInfo, want VerifyParams) error {
 				left.Truncate(time.Second), utc(info.ExpirationTime), utc(want.Now),
 				want.MinRemaining))
 		}
+	}
+	if want.ChainMismatch != "" {
+		problems = append(problems, want.ChainMismatch)
+	}
+	if want.ChainUncheckable != "" {
+		problems = append(problems, want.ChainUncheckable)
+		incomplete++
 	}
 	if want.OrderingUncheckable != "" {
 		problems = append(problems, want.OrderingUncheckable)

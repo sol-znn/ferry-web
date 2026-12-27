@@ -1092,11 +1092,12 @@ func TestAuditFreezesTheContractOnceCommitted(t *testing.T) {
 	got, _ = m.Store.Load(sw.ID)
 	got.Funding = &FundingOutput{TxID: "5ae77294d1bd1dea7fce8b235ae89b80585424aeaa907f181282db9ed9b9fd0a", Value: 400_000, Confirmed: true}
 	got.Zenon.HtlcID = "9f"
-	// Complete terms, or the verdict is withdrawn on load (F03) and the
-	// "nothing changed" comparison below has something to compare against.
+	// Complete terms and chain binding, or the verdict is withdrawn on load
+	// and the "nothing changed" comparison below has something to compare against.
 	got.Zenon.PeerAddress = "z1qqvwzz2xq7q5gwk6uhcddgrpxlfcyzc8rsu82s"
 	got.Zenon.AmountDisplay = "10"
 	got.Zenon.Verified = true
+	got.Zenon.VerifiedChainID = 69
 	if err := m.Store.Save(got); err != nil {
 		t.Fatalf("Save: %v", err)
 	}

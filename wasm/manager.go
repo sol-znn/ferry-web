@@ -399,13 +399,14 @@ func (m *Manager) SetCounterpartyPKH(id, pkhHex string) (*Swap, error) {
 	// Clear any prior verdict and mark it pending so auto-refresh re-verifies
 	// it against the new contract's locktime.
 	if sw.Zenon.Verified || strings.TrimSpace(sw.Zenon.HtlcID) != "" {
-		sw.Zenon.Verified = false
-		sw.Zenon.VerifyPending = strings.TrimSpace(sw.Zenon.HtlcID) != ""
-		sw.Zenon.VerifiedChainID = 0
-		sw.Zenon.VerifiedAnchorHeight = 0
-		sw.Zenon.VerifiedAnchorHash = ""
-		if strings.TrimSpace(sw.Zenon.HtlcID) != "" {
-			sw.Zenon.VerifyError = "Bitcoin contract was built; re-verifying the Zenon HTLC against its timelock"
+		hasID := strings.TrimSpace(sw.Zenon.HtlcID) != ""
+		errMsg := ""
+		if hasID {
+			errMsg = "Bitcoin contract was built; re-verifying the Zenon HTLC against its timelock"
+		}
+		sw.clearZenonVerdict(hasID, errMsg)
+		sw.Zenon.VerifiedHtlcID = ""
+		if hasID {
 			sw.log("Bitcoin contract built (%s); cleared prior Zenon verification for %s so it "+
 				"is re-checked against the contract timelock", sw.ContractAddr, sw.Zenon.HtlcID)
 		}
@@ -582,9 +583,9 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*Swap, error) {
 	if err != nil {
 		return nil, err
 	}
-	if m.Network != "" && sw.Network != "" && sw.Network != m.Network {
+	if m.Network != "" && canonNetwork(sw.Network) != canonNetwork(m.Network) {
 		return nil, fmt.Errorf("this swap is on %s, but the app is set to %s -- switch network "+
-			"before refreshing from the chain", sw.Network, m.Network)
+			"before refreshing from the chain", canonNetwork(sw.Network), canonNetwork(m.Network))
 	}
 	if len(sw.Contract) == 0 {
 		return sw, nil // nothing on chain to look at yet
@@ -714,16 +715,13 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*Swap, error) {
 
 	// Verify that a stored Zenon verdict still belongs to the Zenon chain the
 	// current node serves (a user can change the Zenon node URL without changing
-	// Network). If the chain identity disagrees, withdraw the verdict and mark
-	// it pending so the HTLC is re-checked against the current node.
-	if m.Znn != nil && sw.Zenon.Verified && (sw.Zenon.VerifiedChainID != 0 || sw.Zenon.VerifiedAnchorHash != "") {
+	// Network). Skip already-unlocked legs: unlocking deletes the entry from the
+	// contract, so withdrawing their verdict would leave them permanently
+	// unverifiable even back on the right node.
+	if m.Znn != nil && sw.Zenon.Verified && sw.Zenon.UnlockHash == "" && !sw.Zenon.UnlockSeen &&
+		(sw.Zenon.VerifiedChainID != 0 || sw.Zenon.VerifiedAnchorHash != "") {
 		if mismatch := m.checkZenonVerdictChain(ctx, sw); mismatch != "" {
-			sw.Zenon.Verified = false
-			sw.Zenon.VerifyPending = true
-			sw.Zenon.VerifiedChainID = 0
-			sw.Zenon.VerifiedAnchorHeight = 0
-			sw.Zenon.VerifiedAnchorHash = ""
-			sw.Zenon.VerifyError = mismatch
+			sw.clearZenonVerdict(true, mismatch)
 			sw.log("withdrew Zenon verification: %s", mismatch)
 		}
 	}
@@ -1405,19 +1403,47 @@ func (m *Manager) checkZenonVerdictChain(ctx context.Context, sw *Swap) string {
 	return ""
 }
 
-// zenonExpectations is zenonVerifyParams with the two things only a node can
-// supply filled in: the chain's own clock, and the agreed amount in base units.
-// One function rather than a step inside VerifyZenon because the search below
-// verifies candidates through exactly the same expectations -- a shortlist held
-// to laxer terms would be a way of accepting an HTLC by not typing it in.
-func (m *Manager) zenonExpectations(ctx context.Context, sw *Swap) znn.VerifyParams {
-	want := zenonVerifyParams(sw)
+// znnMainnetChainID is Zenon Network of Momentum Alphanet's chain identifier.
+const znnMainnetChainID uint64 = 1
+
+// zenonExpectationsWithChain is zenonExpectations plus the Zenon chain identity
+// (chainIdentifier and genesis anchor momentum) read from m.Znn during the same
+// check so VerifyZenon binds the verdict without duplicate RPCs and never marks
+// a swap verified when chain identity could not be checked.
+func (m *Manager) zenonExpectationsWithChain(ctx context.Context, sw *Swap) (
+	want znn.VerifyParams, chainID uint64, anchorHeight uint64, anchorHash string,
+) {
+	want = zenonVerifyParams(sw)
 	// The contract compares expirationTime against momentum time, so the expiry
-	// checks have to use the chain's clock rather than this machine's.
+	// checks have to use the chain's clock rather than this machine's, and
+	// binding the verdict to the Zenon chain requires reading its identity.
 	if mom, merr := m.Znn.FrontierMomentum(ctx); merr == nil {
 		want.Now = mom.Timestamp
+		chainID = mom.ChainIdentifier
+		// Mainnet swaps must verify against Zenon mainnet (chain 1), never a
+		// devnet/testnet node served while Bitcoin is set to mainnet.
+		if canonNetwork(sw.Network) == "mainnet" && mom.ChainIdentifier != znnMainnetChainID {
+			want.ChainMismatch = fmt.Sprintf("this swap is on mainnet (Zenon chain %d), but the "+
+				"Zenon node reports chain %d -- switch to a mainnet Zenon node",
+				znnMainnetChainID, mom.ChainIdentifier)
+		}
+		if mom.Height >= 1 {
+			if g, gerr := m.Znn.MomentumAt(ctx, 1); gerr == nil && g.Hash != "" {
+				anchorHeight = 1
+				anchorHash = g.Hash
+			} else if gerr != nil {
+				want.ChainUncheckable = fmt.Sprintf(
+					"could not read Zenon genesis momentum to bind chain identity (%v)", gerr)
+			} else {
+				want.ChainUncheckable = "Zenon node returned an empty hash for momentum 1, so chain identity could not be bound"
+			}
+		} else if chainID == 0 {
+			want.ChainUncheckable = "Zenon node reported no chain identifier or genesis momentum, so chain identity could not be bound"
+		}
 	} else {
 		want.Now = time.Now().Unix()
+		want.ChainUncheckable = fmt.Sprintf(
+			"could not read the Zenon frontier momentum to check expiry and chain identity (%v)", merr)
 		sw.log("could not read the Zenon frontier momentum (%v); using local time for the expiry check", merr)
 	}
 	// The agreed amount is the decimal string the user typed and the node reports
@@ -1440,6 +1466,13 @@ func (m *Manager) zenonExpectations(ctx context.Context, sw *Swap) znn.VerifyPar
 			want.MinAmount = amt
 		}
 	}
+	return want, chainID, anchorHeight, anchorHash
+}
+
+// zenonExpectations is zenonVerifyParams with the chain's clock, chain identity,
+// and agreed amount in base units filled in.
+func (m *Manager) zenonExpectations(ctx context.Context, sw *Swap) znn.VerifyParams {
+	want, _, _, _ := m.zenonExpectationsWithChain(ctx, sw)
 	return want
 }
 
@@ -1517,9 +1550,8 @@ func (m *Manager) SetZenonTerms(ctx context.Context, id, self, peer, amount stri
 		return nil, err
 	}
 	if changed && sw.Zenon.HtlcID != "" {
-		sw.Zenon.Verified = false
-		sw.Zenon.VerifyError = ""
-		sw.Zenon.VerifyPending = false
+		sw.clearZenonVerdict(false, "")
+		sw.Zenon.VerifiedHtlcID = ""
 		sw.log("the Zenon terms changed, so HTLC %s must be verified again", sw.Zenon.HtlcID)
 	}
 	if !changed {
@@ -1554,9 +1586,9 @@ func (m *Manager) verifyZenon(ctx context.Context, id, htlcID string, fromPeer b
 	if err != nil {
 		return nil, nil, err
 	}
-	if m.Network != "" && sw.Network != "" && sw.Network != m.Network {
+	if m.Network != "" && canonNetwork(sw.Network) != canonNetwork(m.Network) {
 		return nil, nil, fmt.Errorf("this swap is on %s, but the app is set to %s -- switch "+
-			"network before verifying a Zenon HTLC", sw.Network, m.Network)
+			"network before verifying a Zenon HTLC", canonNetwork(sw.Network), canonNetwork(m.Network))
 	}
 	if fromPeer && sw.ZenonHtlcIsOurs() {
 		return nil, nil, errors.New("refused peer-supplied Zenon HTLC id: you create the Zenon " +
@@ -1617,20 +1649,23 @@ func (m *Manager) verifyZenon(ctx context.Context, id, htlcID string, fromPeer b
 		return nil, nil, fmt.Errorf("%w. %s", err, fate.Explanation)
 	}
 
-	want := m.zenonExpectations(ctx, sw)
+	want, chainID, anchorHeight, anchorHash := m.zenonExpectationsWithChain(ctx, sw)
 	want.ExpectID = htlcID
 
 	verr := client.Verify(info, want)
 
 	// Never let a failing candidate overwrite an HTLC id that is verified,
-	// previously passed verification, unlocked, or on our own leg: otherwise a
+	// previously passed verification, or already unlocked: otherwise a
 	// counterparty session message could wipe out a good verdict, expiry, or
 	// reclaim id after funds are committed (even after under 2h remain).
+	// Manual corrections of an unverified wrong id on our own leg (e.g. pasting
+	// the real expired HTLC id in order to reclaim) remain allowed, while peer
+	// messages on our own leg were already refused above.
 	wasVerified := sw.Zenon.Verified ||
 		(sw.Zenon.VerifiedHtlcID != "" &&
 			strings.EqualFold(strings.TrimPrefix(sw.Zenon.VerifiedHtlcID, "0x"), strings.TrimPrefix(existingID, "0x")))
 	if verr != nil && existingID != "" && !sameID &&
-		(wasVerified || sw.Zenon.UnlockHash != "" || sw.Zenon.UnlockSeen || sw.ZenonHtlcIsOurs()) {
+		(wasVerified || sw.Zenon.UnlockHash != "" || sw.Zenon.UnlockSeen) {
 		return nil, info, fmt.Errorf("refused HTLC %s (keeping existing Zenon HTLC %s): %w",
 			htlcID, existingID, verr)
 	}
@@ -1669,35 +1704,19 @@ func (m *Manager) verifyZenon(ctx context.Context, id, htlcID string, fromPeer b
 	// participant's leg. Recording a node's bad minute as an answer stops both
 	// permanently, on a swap where nothing is actually wrong, and the only way
 	// out is somebody noticing and pressing Send by hand.
-	sw.Zenon.VerifyPending = verr != nil && znn.CheckIncomplete(verr)
 	if verr != nil {
-		sw.Zenon.Verified = false
-		sw.Zenon.VerifiedChainID = 0
-		sw.Zenon.VerifiedAnchorHeight = 0
-		sw.Zenon.VerifiedAnchorHash = ""
-		sw.Zenon.VerifyError = verr.Error()
+		sw.clearZenonVerdict(znn.CheckIncomplete(verr), verr.Error())
 		if !repeat {
 			sw.log("Zenon HTLC %s FAILED verification: %v", htlcID, verr)
 		}
 	} else {
 		sw.Zenon.Verified = true
+		sw.Zenon.VerifyPending = false
 		sw.Zenon.VerifiedHtlcID = htlcID
 		sw.Zenon.VerifyError = ""
-		// Bind the verdict to the Zenon chain identity (chainIdentifier +
-		// genesis momentum hash) that produced it so changing the Zenon node
-		// URL to another chain invalidates the stored verdict.
-		sw.Zenon.VerifiedChainID = 0
-		sw.Zenon.VerifiedAnchorHeight = 0
-		sw.Zenon.VerifiedAnchorHash = ""
-		if mom, merr := client.FrontierMomentum(ctx); merr == nil {
-			sw.Zenon.VerifiedChainID = mom.ChainIdentifier
-			if mom.Height >= 1 {
-				if g, gerr := client.MomentumAt(ctx, 1); gerr == nil && g.Hash != "" {
-					sw.Zenon.VerifiedAnchorHeight = 1
-					sw.Zenon.VerifiedAnchorHash = g.Hash
-				}
-			}
-		}
+		sw.Zenon.VerifiedChainID = chainID
+		sw.Zenon.VerifiedAnchorHeight = anchorHeight
+		sw.Zenon.VerifiedAnchorHash = anchorHash
 		if !repeat {
 			sw.log("Zenon HTLC %s verified: hashlock, parties, amount and expiry all match (it is the %s leg)",
 				htlcID, legOwner(sw.ZenonLegIsInitiators()))
@@ -1731,9 +1750,9 @@ func (m *Manager) FindZenonHtlc(ctx context.Context, id string) (*Swap, *znn.Htl
 	if err != nil {
 		return nil, nil, err
 	}
-	if m.Network != "" && sw.Network != "" && sw.Network != m.Network {
+	if m.Network != "" && canonNetwork(sw.Network) != canonNetwork(m.Network) {
 		return nil, nil, fmt.Errorf("this swap is on %s, but the app is set to %s -- switch "+
-			"network before searching Zenon", sw.Network, m.Network)
+			"network before searching Zenon", canonNetwork(sw.Network), canonNetwork(m.Network))
 	}
 	client := m.Znn
 	if client == nil {

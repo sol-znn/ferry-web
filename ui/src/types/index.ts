@@ -80,6 +80,10 @@ export interface ZenonLeg {
   verifyError?: string
   /** Not checked against the chain YET — not checked and found wanting. */
   verifyPending?: boolean
+  verifiedChainId?: number
+  verifiedAnchorHeight?: number
+  verifiedAnchorHash?: string
+  verifiedHtlcId?: string
   /**
    * The transaction this browser published to unlock the counterparty's HTLC. An
    * unlock deletes the entry, so afterwards no node can be asked whether this leg

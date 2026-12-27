@@ -525,23 +525,45 @@ func missingReasons(ms []MissingTerm) []string {
 // zeroAmount reports whether a plain-decimal amount is nothing at all.
 func zeroAmount(s string) bool { return strings.Trim(s, "0.") == "" }
 
+// canonNetwork normalises Bitcoin network names so empty defaults to "mainnet"
+// (matching NetworkParams) and "testnet3"/"testnet" compare equal.
+func canonNetwork(net string) string {
+	switch strings.ToLower(strings.TrimSpace(net)) {
+	case "", "mainnet":
+		return "mainnet"
+	case "testnet", "testnet3":
+		return "testnet"
+	default:
+		return strings.ToLower(strings.TrimSpace(net))
+	}
+}
+
+// clearZenonVerdict withdraws any stored Zenon verification verdict and its
+// chain binding in one place so callers cannot leave stale chain metadata
+// behind. It intentionally preserves VerifiedHtlcID unless the caller clears it
+// separately (for example when agreed terms change or a pre-contract verdict
+// was never complete).
+func (s *Swap) clearZenonVerdict(pending bool, errMsg string) {
+	s.Zenon.Verified = false
+	s.Zenon.VerifyPending = pending
+	s.Zenon.VerifiedChainID = 0
+	s.Zenon.VerifiedAnchorHeight = 0
+	s.Zenon.VerifiedAnchorHash = ""
+	s.Zenon.VerifyError = errMsg
+}
+
 // withdrawStaleVerdict takes back a `verified` that was reached against
-// incomplete terms. The release that had this finding could persist such a
-// verdict, and a record survives an upgrade in localStorage and in a backup;
-// the flag is what planUnlock trusts, so it cannot be allowed to outlive the
-// rule. Applied on every load, idempotently, and said once in the log.
+// incomplete terms, before the Bitcoin contract existed, or by an earlier
+// release without recording Zenon chain identity. Applied on every load,
+// idempotently, and said once in the log.
 func (s *Swap) withdrawStaleVerdict() {
 	if !s.Zenon.Verified {
 		return
 	}
 	if missing := s.MissingZenonTerms(); len(missing) > 0 {
-		s.Zenon.Verified = false
-		s.Zenon.VerifyPending = false
-		s.Zenon.VerifiedChainID = 0
-		s.Zenon.VerifiedAnchorHeight = 0
-		s.Zenon.VerifiedAnchorHash = ""
-		s.Zenon.VerifyError = "verified by an earlier release against incomplete terms: " +
-			strings.Join(missingReasons(missing), "; ") + ". Add them to the swap and verify again"
+		s.clearZenonVerdict(false, "verified by an earlier release against incomplete terms: "+
+			strings.Join(missingReasons(missing), "; ")+". Add them to the swap and verify again")
+		s.Zenon.VerifiedHtlcID = ""
 		msg := "withdrew a verification reached against incomplete terms; the HTLC must be verified again"
 		if !loggedOnce(s, msg) {
 			s.log("%s", msg)
@@ -553,13 +575,27 @@ func (s *Swap) withdrawStaleVerdict() {
 	// contract before a Zenon HTLC can be considered verified, because without
 	// one the leg-ordering check cannot run.
 	if len(s.Contract) == 0 && !(s.ZenonHtlcIsOurs() && s.ZenonLegIsInitiators()) {
-		s.Zenon.Verified = false
-		s.Zenon.VerifyPending = true
-		s.Zenon.VerifiedChainID = 0
-		s.Zenon.VerifiedAnchorHeight = 0
-		s.Zenon.VerifiedAnchorHash = ""
-		s.Zenon.VerifyError = "verified before the Bitcoin contract existed (timelock ordering could not be checked); verify again once the contract is built"
+		s.clearZenonVerdict(true, "verified before the Bitcoin contract existed (timelock ordering could not be checked); verify again once the contract is built")
+		s.Zenon.VerifiedHtlcID = ""
 		msg := "withdrew a Zenon verification recorded before the Bitcoin contract existed; it must be re-verified against the contract timelock"
+		if !loggedOnce(s, msg) {
+			s.log("%s", msg)
+		}
+		return
+	}
+	// Backfill VerifiedHtlcID on pre-upgrade verified records so a peer's
+	// failing decoy id still cannot overwrite HtlcID even if Verified clears.
+	if s.Zenon.VerifiedHtlcID == "" && strings.TrimSpace(s.Zenon.HtlcID) != "" {
+		s.Zenon.VerifiedHtlcID = strings.TrimSpace(s.Zenon.HtlcID)
+	}
+	// Pre-upgrade verdicts recorded no Zenon chain identity, so a Zenon node
+	// switch could otherwise keep Verified=true unnoticed. Mark them pending
+	// for automatic re-verification unless the leg is already unlocked (an
+	// unlocked entry is deleted from the contract and cannot be re-verified).
+	if s.Zenon.VerifiedChainID == 0 && s.Zenon.VerifiedAnchorHash == "" &&
+		s.Zenon.UnlockHash == "" && !s.Zenon.UnlockSeen {
+		s.clearZenonVerdict(true, "verified by an earlier release without recording the Zenon chain identity; re-verifying against your current Zenon node")
+		msg := "withdrew a pre-upgrade Zenon verification with no chain identity recorded; re-verifying against the current Zenon node"
 		if !loggedOnce(s, msg) {
 			s.log("%s", msg)
 		}
