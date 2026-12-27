@@ -156,13 +156,7 @@ export interface Swap {
    *  Manager.Redeem share one rule. */
   redeemBlocker?: string
   redeemBlockerReason?:
-    | 'spent'
-    | 'unfunded'
-    | 'expired'
-    | 'near_expiry'
-    | 'short'
-    | 'unconfirmed'
-    | 'confirmations'
+    'spent' | 'unfunded' | 'expired' | 'near_expiry' | 'short' | 'unconfirmed' | 'confirmations'
   /** Nothing about the counterparty's Bitcoin funding stands in the way of
    *  this side creating its Zenon HTLC. False only for the participant in a
    *  Bitcoin-initiated swap while that funding is missing, short, unconfirmed

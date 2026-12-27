@@ -1213,24 +1213,43 @@ func (m *Manager) Redeem(ctx context.Context, id, destAddr string) (*Swap, error
 	}
 	feeRate, err := backend.FeeRate(ctx, 3)
 	if err != nil || feeRate <= 0 {
-		// Do not silently broadcast a secret-revealing redeem at a 2 sat/vB
-		// fallback: during a fee spike a low-fee redeem can sit unconfirmed
-		// past the locktime after already publishing the secret.
+		// On mainnet, never broadcast a secret-revealing redeem without a live
+		// near-target fee estimate: a low fallback rate during a fee spike can
+		// leave the redeem unconfirmed past the locktime after publishing the
+		// secret. On test networks (regtest/signet/testnet) where Esplora often
+		// returns an empty fee-estimate map (ErrNoFeeEstimate), allow the 2.0
+		// sat/vB floor while still refusing real transport/node errors.
 		if sw.RedeemRevealsSecret() {
-			if err != nil {
+			if err != nil && errors.Is(err, chain.ErrNoFeeEstimate) && sw.Network != "mainnet" {
+				feeRate = 2.0
+				sw.log("Bitcoin test network (%s) returned no fee estimate; using %.1f sat/vB floor",
+					sw.Network, feeRate)
+			} else if err != nil {
 				return nil, fmt.Errorf("not redeeming: could not read a live Bitcoin fee estimate "+
 					"before publishing your secret (%w); retry once the node answers or use the "+
 					"Recover page with an explicit fee rate", err)
+			} else {
+				return nil, errors.New("not redeeming: Bitcoin node returned no usable fee estimate " +
+					"before publishing your secret; retry once the node answers or use the Recover " +
+					"page with an explicit fee rate")
 			}
-			return nil, errors.New("not redeeming: Bitcoin node returned no usable fee estimate " +
-				"before publishing your secret; retry once the node answers or use the Recover " +
-				"page with an explicit fee rate")
+		} else {
+			feeRate = 2.0
 		}
-		feeRate = 2.0
 	}
 	spend, err := BuildRedeem(sw.Contract, *sw.Funding, sw.Key, sw.Secret, destAddr, feeRate, params)
 	if err != nil {
 		return nil, err
+	}
+	// Persist the signed redeem attempt BEFORE broadcasting on a secret-revealing
+	// leg so if the broadcast relays but the HTTP reply times out, the recovery
+	// file still carries redeemTxid and knows the secret may already be public.
+	if sw.RedeemRevealsSecret() && sw.RedeemTx == nil {
+		sw.RedeemTx = spend
+		sw.log("broadcasting redeem %s (%d sat fee at %.2f sat/vB)", spend.TxID, spend.Fee, feeRate)
+		if serr := m.Store.Save(sw); serr != nil {
+			return nil, serr
+		}
 	}
 	txid, err := backend.Broadcast(ctx, spend.RawHex)
 	if err != nil {

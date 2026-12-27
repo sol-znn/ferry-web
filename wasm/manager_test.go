@@ -2314,8 +2314,10 @@ func TestSecretRevealingRedeemGates(t *testing.T) {
 		t.Fatalf("Manager.Redeem refused future-lockTime swap with stale StateExpired: %v", err)
 	}
 
-	// 9. Missing fee estimate refuses secret-revealing redeem (no silent 2 sat/vB
-	// fallback) while participant redeem still uses the fallback.
+	// 9. Missing / zero / distant fee estimate refuses secret-revealing redeem
+	// on mainnet (tested through the REAL chain.Client as well as stubBackend),
+	// while a participant redeem still falls back to 2 sat/vB and test networks
+	// allow ErrNoFeeEstimate fallback.
 	swNoFee, pkNoFee := mkSwap("aa1100000000000a", RoleInitiator, lockSafe, StateFunded,
 		&FundingOutput{Vout: 0, Value: 400_000, Confirmed: true, BlockHeight: 100, Confirmations: 1})
 	rawNoFee, txidNoFee := fundingTxPaying(t, pkNoFee, 400_000)
@@ -2328,10 +2330,98 @@ func TestSecretRevealingRedeemGates(t *testing.T) {
 	mNoFee := newManager(t, bNoFee)
 	_ = mNoFee.Store.Save(swNoFee)
 	if _, err := mNoFee.Redeem(t.Context(), swNoFee.ID, ""); err == nil || !strings.Contains(err.Error(), "fee estimate") {
-		t.Fatalf("Manager.Redeem fell back to 2 sat/vB for secret-revealing redeem: %v", err)
+		t.Fatalf("Manager.Redeem fell back to 2 sat/vB on fee error for secret-revealing redeem: %v", err)
+	}
+	// Zero fee rate without error must also be refused for secret-revealing redeem.
+	bNoFee.feeRateErr = nil
+	bNoFee.feeRate = 0
+	if _, err := mNoFee.Redeem(t.Context(), swNoFee.ID, ""); err == nil || !strings.Contains(err.Error(), "fee estimate") {
+		t.Fatalf("Manager.Redeem accepted 0 sat/vB for secret-revealing redeem: %v", err)
 	}
 	if bNoFee.broadcasts != 0 {
 		t.Fatalf("fee-estimate refusal broadcast %d tx", bNoFee.broadcasts)
+	}
+	// Participant redeem with fee error MUST STILL SUCCEED using 2 sat/vB fallback.
+	swPartFee, pkPF := mkSwap("aa1100000000000c", RoleParticipant, lockSafe, StateFunded,
+		&FundingOutput{Vout: 0, Value: 400_000, Confirmed: true, BlockHeight: 100, Confirmations: 1})
+	rawPF, txidPF := fundingTxPaying(t, pkPF, 400_000)
+	swPartFee.Funding.TxID = txidPF
+	bPF := &stubBackend{feeRateErr: errors.New("fee endpoint down"), rawTx: map[string]string{txidPF: rawPF}}
+	mPF := newManager(t, bPF)
+	_ = mPF.Store.Save(swPartFee)
+	if got, err := mPF.Redeem(t.Context(), swPartFee.ID, ""); err != nil || got.State != StateRedeemed || bPF.broadcasts != 1 {
+		t.Fatalf("participant redeem failed on fee error: got=%+v err=%v broadcasts=%d", got, err, bPF.broadcasts)
+	}
+
+	// Real chain.Client.FeeRate tests:
+	//  - {} returns ErrNoFeeEstimate (refused on mainnet secret-revealing redeem,
+	//    allowed with 2.0 sat/vB floor on regtest)
+	//  - {"1008": 1.1} (distant 1-week target) returns ErrNoFeeEstimate for target=3
+	//  - {"1": 80, "2": 60} picks faster target 2 -> 60 sat/vB!
+	feeResp := `{}`
+	mainDest := "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+	mainContract, _ := BuildContract(refundKey.PKH, redeemKey.PKH, lockSafe, hash)
+	mainAddr, _ := ContractAddress(mainContract, &chaincfg.MainNetParams)
+	mainPK, _ := contractPkScript(mainContract, &chaincfg.MainNetParams)
+	mainRaw, mainTxID := fundingTxPaying(t, mainPK, 400_000)
+	esploraBroadcasts := 0
+	esploraSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/fee-estimates":
+			fmt.Fprint(w, feeResp)
+		case strings.HasSuffix(r.URL.Path, "/utxo"):
+			fmt.Fprintf(w, `[{"txid":%q,"vout":0,"value":400000,"status":{"confirmed":true,"block_height":100}}]`, mainTxID)
+		case r.URL.Path == "/blocks/tip/height":
+			fmt.Fprint(w, "101")
+		case r.URL.Path == "/tx/"+mainTxID+"/hex":
+			fmt.Fprint(w, mainRaw)
+		case r.URL.Path == "/tx" && r.Method == http.MethodPost:
+			esploraBroadcasts++
+			fmt.Fprint(w, strings.Repeat("ab", 32))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(esploraSrv.Close)
+	realClient := chain.New(esploraSrv.URL)
+	if _, err := realClient.FeeRate(t.Context(), 3); !errors.Is(err, chain.ErrNoFeeEstimate) {
+		t.Fatalf("empty /fee-estimates returned err=%v, want ErrNoFeeEstimate", err)
+	}
+	feeResp = `{"1008":1.1}`
+	if _, err := realClient.FeeRate(t.Context(), 3); !errors.Is(err, chain.ErrNoFeeEstimate) {
+		t.Fatalf("distant 1008-block estimate returned err=%v, want ErrNoFeeEstimate", err)
+	}
+	feeResp = `{"1":80,"2":60}`
+	if rate, err := realClient.FeeRate(t.Context(), 3); err != nil || rate != 60 {
+		t.Fatalf("faster-target estimate returned (%v, %v), want (60, nil)", rate, err)
+	}
+	// Through Manager.Redeem on mainnet with real chain.Client: {} and {"1008":1.1}
+	// must refuse with 0 broadcasts!
+	mMain := &Manager{Store: NewStore(NewMemStorage()), Chain: realClient, Network: "mainnet"}
+	swMain := &Swap{
+		ID: "aa1100000000000d", Network: "mainnet", Role: RoleInitiator, Leg: LegReceive,
+		State: StateFunded, Key: redeemKey, Secret: secret, SecretHash: hash, AmountSats: 400_000,
+		Contract: mainContract, ContractAddr: mainAddr.String(), DestAddr: mainDest,
+		LockTime: lockSafe,
+		Funding: &FundingOutput{
+			TxID: mainTxID, Vout: 0, Value: 400_000, Confirmed: true,
+			BlockHeight: 100, Confirmations: 2, PkScriptHex: hex.EncodeToString(mainPK),
+		},
+	}
+	_ = mMain.Store.Save(swMain)
+	for _, body := range []string{`{}`, `{"1008":1.1}`} {
+		feeResp = body
+		if _, err := mMain.Redeem(t.Context(), swMain.ID, ""); err == nil || !errors.Is(err, chain.ErrNoFeeEstimate) {
+			t.Fatalf("mainnet Redeem with /fee-estimates=%s returned %v, want ErrNoFeeEstimate refusal", body, err)
+		}
+	}
+	if esploraBroadcasts != 0 {
+		t.Fatalf("mainnet fee-estimate refusals broadcast %d tx", esploraBroadcasts)
+	}
+	// With {"1":80,"2":60}, mainnet Redeem uses 60 sat/vB and succeeds.
+	feeResp = `{"1":80,"2":60}`
+	if got, err := mMain.Redeem(t.Context(), swMain.ID, ""); err != nil || got.State != StateRedeemed || esploraBroadcasts != 1 {
+		t.Fatalf("mainnet Redeem with valid faster target: got=%+v err=%v broadcasts=%d", got, err, esploraBroadcasts)
 	}
 
 	// 10. Refresh timelock-reached log message branches on RedeemRevealsSecret().
@@ -2431,13 +2521,18 @@ func TestRecoveryReadmeByLegAndPostLocktimeRebuild(t *testing.T) {
 	}
 
 	// Offline Rebuild on post-locktime initiator file: refused without consent,
-	// allowed with warning when AllowRiskyRedeem is true.
+	// refused on blank fee rate even with consent, allowed with explicit rate + warning.
 	initPastJSON, _ := json.Marshal(initPastRec)
 	if _, err := Rebuild(RebuildRequest{File: string(initPastJSON)}); err == nil ||
-		!strings.Contains(err.Error(), "timelock") || !strings.Contains(err.Error(), "already broadcast") {
-		t.Fatalf("post-locktime Rebuild without consent = %v, want timelock + override guidance", err)
+		!strings.Contains(err.Error(), "timelock") || !strings.Contains(err.Error(), "already broadcast") ||
+		!strings.Contains(err.Error(), "checked an explorer") {
+		t.Fatalf("post-locktime Rebuild without consent = %v, want timelock + all 3 override reasons", err)
 	}
-	res, err := Rebuild(RebuildRequest{File: string(initPastJSON), AllowRiskyRedeem: true})
+	if _, err := Rebuild(RebuildRequest{File: string(initPastJSON), AllowRiskyRedeem: true}); err == nil ||
+		!strings.Contains(err.Error(), "explicit fee rate") {
+		t.Fatalf("risky Rebuild with blank fee rate = %v, want explicit fee rate refusal", err)
+	}
+	res, err := Rebuild(RebuildRequest{File: string(initPastJSON), FeeRate: 15, AllowRiskyRedeem: true})
 	if err != nil {
 		t.Fatalf("post-locktime Rebuild with consent failed: %v", err)
 	}
@@ -2446,41 +2541,61 @@ func TestRecoveryReadmeByLegAndPostLocktimeRebuild(t *testing.T) {
 	}
 
 	// Offline Rebuild on near-locktime initiator file: refused without consent,
-	// allowed with warning when confirmed.
+	// allowed with explicit rate + warning when confirmed.
 	initNearRec := getRec("aa22000000000004", RoleInitiator, LegReceive, lockNear)
 	initNearJSON, _ := json.Marshal(initNearRec)
 	if _, err := Rebuild(RebuildRequest{File: string(initNearJSON)}); err == nil ||
 		!strings.Contains(err.Error(), "safety margin") {
 		t.Fatalf("near-locktime initiator Rebuild without consent = %v, want safety margin refusal", err)
 	}
-	resNear, err := Rebuild(RebuildRequest{File: string(initNearJSON), AllowRiskyRedeem: true})
+	resNear, err := Rebuild(RebuildRequest{File: string(initNearJSON), FeeRate: 15, AllowRiskyRedeem: true})
 	if err != nil || !strings.Contains(resNear.Warning, "RISKY REDEEM") {
 		t.Fatalf("near-locktime initiator Rebuild with consent: res=%+v err=%v", resNear, err)
 	}
 
+	// Legacy recovery file with NO role field but secretHex embedded in the file:
+	// fallback must still treat it as revealsOwnSecret and refuse near-locktime!
+	noRoleRec := make(map[string]any, len(initNearRec))
+	for k, v := range initNearRec {
+		noRoleRec[k] = v
+	}
+	delete(noRoleRec, "role")
+	noRoleJSON, _ := json.Marshal(noRoleRec)
+	if _, err := Rebuild(RebuildRequest{File: string(noRoleJSON)}); err == nil || !strings.Contains(err.Error(), "safety margin") {
+		t.Fatalf("roleless initiator recovery file bypassed near-locktime refusal: %v", err)
+	}
+
 	// Offline Rebuild on near-locktime (pre-locktime) participant file with
-	// supplied preimage: still allowed without warning because secret is public.
-	partNearJSON, _ := json.Marshal(partRec)
+	// supplied preimage AND unconfirmed funding: still allowed without consent
+	// or warning because the participant's secret is already public.
+	partUnconfRec := make(map[string]any, len(partRec))
+	for k, v := range partRec {
+		partUnconfRec[k] = v
+	}
+	partUnconfFunding := *(partRec["funding"].(*FundingOutput))
+	partUnconfFunding.Confirmed = false
+	partUnconfRec["funding"] = &partUnconfFunding
+	partNearJSON, _ := json.Marshal(partUnconfRec)
 	resPart, err := Rebuild(RebuildRequest{File: string(partNearJSON), SecretHex: hex.EncodeToString(secret)})
 	if err != nil || resPart.Action != "redeem" || resPart.Warning != "" {
-		t.Fatalf("near-locktime participant Rebuild: res=%+v err=%v", resPart, err)
+		t.Fatalf("near-locktime unconfirmed participant Rebuild: res=%+v err=%v", resPart, err)
 	}
 
 	// Offline Rebuild on POST-LOCKTIME participant file: refused without consent
-	// (refund race!), allowed with warning when AllowRiskyRedeem is true.
+	// (refund race!), allowed with explicit rate + warning when AllowRiskyRedeem is true.
 	partPastRec := getRec("aa22000000000005", RoleParticipant, LegReceive, lockPast)
 	partPastJSON, _ := json.Marshal(partPastRec)
 	if _, err := Rebuild(RebuildRequest{File: string(partPastJSON), SecretHex: hex.EncodeToString(secret)}); err == nil ||
 		!strings.Contains(err.Error(), "timelock") {
 		t.Fatalf("post-locktime participant Rebuild without consent = %v, want timelock refusal", err)
 	}
-	resPartPast, err := Rebuild(RebuildRequest{File: string(partPastJSON), SecretHex: hex.EncodeToString(secret), AllowRiskyRedeem: true})
+	resPartPast, err := Rebuild(RebuildRequest{File: string(partPastJSON), SecretHex: hex.EncodeToString(secret), FeeRate: 15, AllowRiskyRedeem: true})
 	if err != nil || resPartPast.Action != "redeem" || !strings.Contains(resPartPast.Warning, "RISKY REDEEM") {
 		t.Fatalf("post-locktime participant Rebuild with consent: res=%+v err=%v", resPartPast, err)
 	}
 
 	// Offline Rebuild on initiator file with unconfirmed funding OR short funding:
-	// refused without consent, allowed with warning when AllowRiskyRedeem is true.
+	// refused without consent, allowed with explicit rate + warning when AllowRiskyRedeem is true.
 	lockSafe := time.Now().Add(48 * time.Hour).Unix()
 	initSafeRec := getRec("aa22000000000006", RoleInitiator, LegReceive, lockSafe)
 	unconfRec := make(map[string]any, len(initSafeRec))
@@ -2495,7 +2610,7 @@ func TestRecoveryReadmeByLegAndPostLocktimeRebuild(t *testing.T) {
 		!strings.Contains(err.Error(), "unconfirmed") {
 		t.Fatalf("unconfirmed initiator Rebuild without consent = %v, want unconfirmed refusal", err)
 	}
-	if resU, err := Rebuild(RebuildRequest{File: string(unconfJSON), AllowRiskyRedeem: true}); err != nil || !strings.Contains(resU.Warning, "unconfirmed") {
+	if resU, err := Rebuild(RebuildRequest{File: string(unconfJSON), FeeRate: 15, AllowRiskyRedeem: true}); err != nil || !strings.Contains(resU.Warning, "unconfirmed") {
 		t.Fatalf("unconfirmed initiator Rebuild with consent: res=%+v err=%v", resU, err)
 	}
 
@@ -2511,19 +2626,31 @@ func TestRecoveryReadmeByLegAndPostLocktimeRebuild(t *testing.T) {
 		!strings.Contains(err.Error(), "short funding") {
 		t.Fatalf("short-funded initiator Rebuild without consent = %v, want short funding refusal", err)
 	}
-	if resS, err := Rebuild(RebuildRequest{File: string(shortJSON), AllowRiskyRedeem: true}); err != nil || !strings.Contains(resS.Warning, "short funding") {
+	if resS, err := Rebuild(RebuildRequest{File: string(shortJSON), FeeRate: 15, AllowRiskyRedeem: true}); err != nil || !strings.Contains(resS.Warning, "short funding") {
 		t.Fatalf("short-funded initiator Rebuild with consent: res=%+v err=%v", resS, err)
 	}
 
-	// Fee-bumping a stuck redeem (file carries redeemTxid): secret is already
-	// public on Bitcoin, so Rebuild MUST NOT refuse even near/past locktime,
-	// and MUST return a clear fee-bump warning.
-	bumpRec := make(map[string]any, len(initPastRec))
-	for k, v := range initPastRec {
-		bumpRec[k] = v
+	// Fee-bumping a stuck redeem: save a real swap with RedeemTx set so
+	// handleRecovery ITSELF populates redeemTxid; Rebuild requires an explicit
+	// fee rate and then builds immediately with FEE-BUMP REPLACEMENT REDEEM warning.
+	bumpSw, _ := api.Store.Load("aa22000000000002")
+	bumpSw.RedeemTx = &SpendResult{TxID: strings.Repeat("aa", 32), Fee: 600, VSize: 300, Value: 399_400}
+	if err := api.Store.Save(bumpSw); err != nil {
+		t.Fatalf("Save bumpSw: %v", err)
 	}
-	bumpRec["redeemTxid"] = strings.Repeat("aa", 32)
-	bumpJSON, _ := json.Marshal(bumpRec)
+	bumpBody, _ := json.Marshal(map[string]any{"id": bumpSw.ID})
+	bumpRecRaw, err := handleRecovery(t.Context(), api, bumpBody)
+	if err != nil {
+		t.Fatalf("handleRecovery bumpSw: %v", err)
+	}
+	bumpRecMap := bumpRecRaw.(map[string]any)
+	if bumpRecMap["redeemTxid"] != strings.Repeat("aa", 32) {
+		t.Fatalf("handleRecovery did not emit redeemTxid: %+v", bumpRecMap)
+	}
+	bumpJSON, _ := json.Marshal(bumpRecMap)
+	if _, err := Rebuild(RebuildRequest{File: string(bumpJSON)}); err == nil || !strings.Contains(err.Error(), "explicit higher fee rate") {
+		t.Fatalf("fee-bump Rebuild with blank fee rate = %v, want explicit higher fee rate refusal", err)
+	}
 	resBump, err := Rebuild(RebuildRequest{File: string(bumpJSON), FeeRate: 25})
 	if err != nil || resBump.Action != "redeem" || !strings.Contains(resBump.Warning, "FEE-BUMP REPLACEMENT REDEEM") {
 		t.Fatalf("already-broadcast fee-bump Rebuild: res=%+v err=%v", resBump, err)

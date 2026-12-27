@@ -178,7 +178,9 @@ async function rebuild() {
       v-if="parsed?.leg === 'receive'"
       class="rounded-lg border border-warning/40 bg-warning/5 p-4"
     >
-      <h3 class="text-sm font-semibold">This recovery file holds the REDEEM branch, not a refund</h3>
+      <h3 class="text-sm font-semibold">
+        This recovery file holds the REDEEM branch, not a refund
+      </h3>
       <p class="mt-1 text-sm text-muted-foreground">
         Only the counterparty who funded this Bitcoin contract can refund it after its locktime. If
         you are the initiator and have not redeemed yet,
@@ -351,10 +353,13 @@ async function rebuild() {
         >
           <input v-model="allowRiskyRedeem" type="checkbox" class="mt-0.5" />
           <span>
-            Build the redeem anyway. I understand that broadcasting a redeem publishes the secret,
-            and either (1) I already broadcast a redeem or the secret is already public (e.g.
-            fee-bumping a stuck redeem or claiming as the participant), or (2) my Zenon HTLC has
-            already been reclaimed or was never created.
+            Build the redeem anyway (enter an explicit fee rate above). I understand that
+            broadcasting a redeem publishes the secret, and one of these is true: (1) I already
+            broadcast a redeem or the secret is already public (e.g. fee-bumping a stuck redeem or
+            claiming as the participant), (2) my Zenon HTLC has already been reclaimed or was never
+            created, or (3) this file was saved before funding confirmed and I checked an explorer
+            that the output is now confirmed, unspent, and covers the full agreed amount with more
+            than an hour left before the locktime.
           </span>
         </label>
 

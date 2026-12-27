@@ -243,7 +243,14 @@ func Rebuild(req RebuildRequest) (*RebuildResult, error) {
 		secretAlreadyBroadcast := strings.TrimSpace(rf.RedeemTxID) != ""
 		if secretAlreadyBroadcast {
 			// A redeem was already broadcast, so the secret is already public in
-			// the mempool; never block rebuilding a higher-fee replacement.
+			// the mempool; never block rebuilding a higher-fee replacement, but
+			// require an explicit fee rate so a blank field never rebuilds the
+			// same 2 sat/vB transaction.
+			if req.FeeRate <= 0 {
+				return nil, fmt.Errorf("this file records a previously broadcast redeem (%s): "+
+					"enter an explicit higher fee rate (sat/vB) rather than using the 2 sat/vB "+
+					"default so the replacement confirms before the counterparty refunds", rf.RedeemTxID)
+			}
 			warning = fmt.Sprintf("FEE-BUMP REPLACEMENT REDEEM: this file records a previously "+
 				"broadcast redeem (%s), so the secret is already public on Bitcoin. Broadcast "+
 				"this replacement at a competitive fee rate so it confirms before the "+
@@ -259,8 +266,8 @@ func Rebuild(req RebuildRequest) (*RebuildResult, error) {
 					rem.Truncate(time.Minute), lockUTC, RedeemSafetyMargin))
 			}
 			if revealsOwnSecret && !rf.Funding.Confirmed {
-				risks = append(risks, "the funding output in this file was unconfirmed (still in "+
-					"the mempool), where the sender can replace it after reading your secret")
+				risks = append(risks, "the funding output in this file was unconfirmed when saved "+
+					"(still in the mempool), where the sender could replace it after reading your secret")
 			}
 			if revealsOwnSecret && rf.AmountSats > 0 && rf.Funding.Value < rf.AmountSats {
 				risks = append(risks, fmt.Sprintf("the funding output holds %d sat against %d sat "+
@@ -275,13 +282,22 @@ func Rebuild(req RebuildRequest) (*RebuildResult, error) {
 						"Zenon HTLC to expire and reclaim your ZNN instead. Tick the confirmation "+
 						"box and rebuild ONLY if (1) you already broadcast a redeem or the secret "+
 						"is already public (for example fee-bumping a stuck redeem or claiming as "+
-						"the participant), or (2) your Zenon HTLC has already been reclaimed or "+
-						"was never created", summary)
+						"the participant), (2) your Zenon HTLC has already been reclaimed or was "+
+						"never created, or (3) this file was saved before funding confirmed and "+
+						"you checked an explorer that the output is now confirmed, unspent, and "+
+						"covers the full amount with more than %s left before the locktime",
+						summary, RedeemSafetyMargin)
+				}
+				if req.FeeRate <= 0 {
+					return nil, errors.New("enter an explicit fee rate (sat/vB) when overriding a " +
+						"redeem warning rather than relying on the 2 sat/vB default")
 				}
 				warning = fmt.Sprintf("RISKY REDEEM: %s. Broadcasting publishes the secret; only "+
-					"broadcast if the secret is already public (e.g. fee-bumping a stuck redeem "+
-					"or claiming as the participant) or your Zenon HTLC is already reclaimed or "+
-					"was never created.", summary)
+					"broadcast if (1) the secret is already public (e.g. fee-bumping a stuck redeem "+
+					"or claiming as the participant), (2) your Zenon HTLC is already reclaimed or "+
+					"was never created, or (3) you checked on an explorer that the funding is now "+
+					"confirmed, unspent, and full with more than %s left before the locktime.",
+					summary, RedeemSafetyMargin)
 			}
 		}
 		spend, err = BuildRedeem(contract, *rf.Funding, key, p, to, rate, params)

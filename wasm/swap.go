@@ -513,7 +513,7 @@ func (s *Swap) FundingCommitBlocker() string {
 		return "their Bitcoin funding has not been seen at the contract yet"
 	case s.State == StateRedeemed || s.State == StateRefunded:
 		return "the contract output has already been spent"
-	case s.State == StateExpired:
+	case (s.LockTime > 0 && time.Now().Unix() >= s.LockTime) || (s.LockTime == 0 && s.State == StateExpired):
 		return "the Bitcoin contract's timelock has passed, so their funding is theirs to take back"
 	case s.LockTime > 0 && s.LockTime-time.Now().Unix() < int64((MinLegGap+MinLegRemaining)/time.Second):
 		// A Zenon leg created now would have to expire before the Bitcoin
