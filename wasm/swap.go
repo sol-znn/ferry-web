@@ -237,11 +237,13 @@ type ZenonLeg struct {
 	// better than hiding the button from somebody who has not unlocked at all.
 	UnlockHash string `json:"unlockHash,omitempty"`
 
-	// CreatedAtMomentum is the momentum timestamp of the block that created
-	// HtlcID on the Zenon chain, cached once observed so preimage searches know
-	// when they have walked back past the swap's creation without relying on
-	// the browser's local clock.
-	CreatedAtMomentum int64 `json:"createdAtMomentum,omitempty"`
+	// CreatedAtMomentum and CreatedAtMomentumHtlcID cache the confirmed
+	// momentum timestamp of this swap's validated HTLC create block so preimage
+	// searches know when they have walked past the swap's creation without
+	// relying on the browser's local clock. Tied to the specific HtlcID so an
+	// unrelated or changed id cannot reuse a stale anchor.
+	CreatedAtMomentum       int64  `json:"createdAtMomentum,omitempty"`
+	CreatedAtMomentumHtlcID string `json:"createdAtMomentumHtlcId,omitempty"`
 
 	// UnlockSeen is the mirror of UnlockHash for the side that did NOT publish
 	// the unlock: the counterparty's unlock of this leg was found on the chain.

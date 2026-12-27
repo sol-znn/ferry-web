@@ -763,3 +763,242 @@ func TestOfferZenonFieldsAreValidatedAtDecode(t *testing.T) {
 		}
 	}
 }
+
+// A counterparty cannot poison the preimage search anchor by sending an
+// unrelated newer HTLC id (or from their own address): htlcCreateMomentumTimeFor
+// validates sender, destination, and hashlock, binds the cache to the specific
+// HtlcID, and surfaces truncation and RPC errors distinctly in Refresh and VerifyZenon.
+func TestPreimageAnchorValidationCacheAndTruncation(t *testing.T) {
+	secret, hash, _ := NewSecret()
+	const (
+		realHtlcID  = "1111111111111111111111111111111111111111111111111111111111111111"
+		fakeHtlcID  = "2222222222222222222222222222222222222222222222222222222222222222"
+		unlockTx    = "3333333333333333333333333333333333333333333333333333333333333333"
+	)
+
+	createData := append([]byte{0x1a, 0x2b, 0x3c, 0x4d}, append(make([]byte, 96), hash...)...)
+	unlockPayload, err := znn.PackUnlock(bytes.Repeat([]byte{0x11}, 32), secret)
+	if err != nil {
+		t.Fatalf("PackUnlock: %v", err)
+	}
+
+	// Build a contract chain with 60 noise blocks above the real unlock (at ts=1500)
+	// and realHtlcID created at ts=1000, while fakeHtlcID was created later at ts=5000.
+	totalBlocks := 65
+	contractBlocks := make([]*znn.AccountBlock, totalBlocks)
+	for i := range totalBlocks {
+		ts := int64(4000 - i*30)
+		b := &znn.AccountBlock{
+			Hash: fmt.Sprintf("recv-%d", i), Address: znn.HtlcContractAddress,
+			Height: uint64(totalBlocks - i), BlockType: 5,
+			FromBlockHash: fmt.Sprintf("noise-%d", i),
+			ConfirmationDetail: &struct {
+				MomentumHeight    uint64 `json:"momentumHeight"`
+				MomentumTimestamp int64  `json:"momentumTimestamp"`
+			}{MomentumHeight: uint64(totalBlocks - i), MomentumTimestamp: ts},
+		}
+		if i == 60 {
+			b.FromBlockHash = unlockTx
+			b.ConfirmationDetail.MomentumTimestamp = 1500
+			b.DescendantBlocks = []*znn.AccountBlock{
+				{Hash: "payout", Address: znn.HtlcContractAddress, ToAddress: f03Attacker, BlockType: 4},
+			}
+		}
+		contractBlocks[i] = b
+	}
+
+	var hideUnlock bool
+	var forceRPCError bool
+	var extraBlocks int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+			Params []any  `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		reply := func(res any) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": res})
+		}
+		switch req.Method {
+		case "embedded.htlc.getById":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"error": map[string]any{"code": -32000, "message": "data non existent"},
+			})
+		case "ledger.getAccountBlockByHash":
+			h, _ := req.Params[0].(string)
+			switch h {
+			case realHtlcID:
+				reply(&znn.AccountBlock{
+					Hash: realHtlcID, Address: f03Mine, ToAddress: znn.HtlcContractAddress,
+					Data: base64.StdEncoding.EncodeToString(createData),
+					ConfirmationDetail: &struct {
+						MomentumHeight    uint64 `json:"momentumHeight"`
+						MomentumTimestamp int64  `json:"momentumTimestamp"`
+					}{MomentumHeight: 10, MomentumTimestamp: 1000},
+				})
+			case fakeHtlcID:
+				// Created by attacker AFTER the unlock, even carrying the same hash:
+				// must NEVER be accepted as our swap's anchor.
+				reply(&znn.AccountBlock{
+					Hash: fakeHtlcID, Address: f03Attacker, ToAddress: znn.HtlcContractAddress,
+					Data: base64.StdEncoding.EncodeToString(createData),
+					ConfirmationDetail: &struct {
+						MomentumHeight    uint64 `json:"momentumHeight"`
+						MomentumTimestamp int64  `json:"momentumTimestamp"`
+					}{MomentumHeight: 99, MomentumTimestamp: 5000},
+				})
+			case unlockTx:
+				if hideUnlock {
+					reply(nil)
+					return
+				}
+				reply(&znn.AccountBlock{
+					Hash: unlockTx, Address: f03Attacker, ToAddress: znn.HtlcContractAddress,
+					BlockType: 2, Data: base64.StdEncoding.EncodeToString(unlockPayload),
+				})
+			default:
+				reply(nil)
+			}
+		case "ledger.getAccountBlocksByPage":
+			if forceRPCError {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0", "id": req.ID,
+					"error": map[string]any{"code": -32000, "message": "node overloaded"},
+				})
+				return
+			}
+			addr, _ := req.Params[0].(string)
+			page := int(req.Params[1].(float64))
+			size := int(req.Params[2].(float64))
+			if !strings.EqualFold(addr, znn.HtlcContractAddress) {
+				reply(map[string]any{"count": 0, "more": false, "list": []*znn.AccountBlock{}})
+				return
+			}
+			count := len(contractBlocks) + extraBlocks
+			start := page * size
+			if extraBlocks > 0 {
+				// Return a full page of newer noise blocks (ts=3000) past maxPages.
+				pageList := make([]*znn.AccountBlock, size)
+				for i := range size {
+					pageList[i] = &znn.AccountBlock{
+						Hash: fmt.Sprintf("spam-%d-%d", page, i), Address: znn.HtlcContractAddress,
+						Height: uint64(count - start - i), BlockType: 5, FromBlockHash: "0000",
+						ConfirmationDetail: &struct {
+							MomentumHeight    uint64 `json:"momentumHeight"`
+							MomentumTimestamp int64  `json:"momentumTimestamp"`
+						}{MomentumHeight: 50, MomentumTimestamp: 3000},
+					}
+				}
+				reply(map[string]any{"count": count, "more": false, "list": pageList})
+				return
+			}
+			if start >= len(contractBlocks) {
+				reply(map[string]any{"count": len(contractBlocks), "more": false, "list": []*znn.AccountBlock{}})
+				return
+			}
+			end := min(start+size, len(contractBlocks))
+			reply(map[string]any{"count": len(contractBlocks), "more": false, "list": contractBlocks[start:end]})
+		default:
+			reply(nil)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	m := newManager(t, &stubBackend{feeRate: 2})
+	m.Znn = znn.New(srv.URL)
+
+	// Build a participant receiving-BTC swap whose HTLC was poisoned with fakeHtlcID.
+	refundKey := mustKey(t)
+	sw, err := m.Create(CreateParams{
+		Role: RoleParticipant, Leg: LegReceive, AmountSats: 400_000,
+		DestAddr: regtestDest, SecretHashHex: hex.EncodeToString(hash),
+		ZenonSelfAddress: f03Mine, ZenonPeerAddress: f03Attacker, ZenonAmount: "10",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	contract, _ := BuildContract(refundKey.PKH, sw.Key.PKH, time.Now().Add(48*time.Hour).Unix(), hash)
+	if _, err := m.AuditContract(sw.ID, hex.EncodeToString(contract)); err != nil {
+		t.Fatalf("AuditContract: %v", err)
+	}
+	loaded, _ := m.Store.Load(sw.ID)
+	loaded.Zenon.HtlcID = fakeHtlcID
+	if err := m.Store.Save(loaded); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	// 1. Refresh must reject fakeHtlcID as anchor (wrong sender) and still find
+	// the real unlock on page 1 (index 60, with more=false).
+	refreshed, err := m.Refresh(t.Context(), sw.ID)
+	if err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	if !bytes.Equal(refreshed.Secret, secret) || !refreshed.Zenon.UnlockSeen {
+		t.Fatalf("poisoned HtlcID prevented preimage recovery: secret=%x unlockSeen=%v",
+			refreshed.Secret, refreshed.Zenon.UnlockSeen)
+	}
+
+	// 2. Truncation in Refresh & VerifyZenon: with 2500 spam blocks above realHtlcID,
+	// VerifyZenon must report truncation and Refresh must log truncatedPreimageNote.
+	extraBlocks = 2500
+	m2 := newManager(t, &stubBackend{feeRate: 2})
+	m2.Znn = m.Znn
+	sw2, _ := m2.Create(CreateParams{
+		Role: RoleParticipant, Leg: LegReceive, AmountSats: 400_000,
+		DestAddr: regtestDest, SecretHashHex: hex.EncodeToString(hash),
+		ZenonSelfAddress: f03Mine, ZenonPeerAddress: f03Attacker, ZenonAmount: "10",
+	})
+	c2, _ := BuildContract(refundKey.PKH, sw2.Key.PKH, time.Now().Add(48*time.Hour).Unix(), hash)
+	_, _ = m2.AuditContract(sw2.ID, hex.EncodeToString(c2))
+	l2, _ := m2.Store.Load(sw2.ID)
+	// First run unanchored (HtlcID empty): must NOT consume truncatedPreimageNote.
+	l2, err = m2.Refresh(t.Context(), sw2.ID)
+	if err != nil {
+		t.Fatalf("unanchored Refresh: %v", err)
+	}
+	if loggedOnce(l2, truncatedPreimageNote) {
+		t.Fatal("unanchored Refresh prematurely logged anchored truncatedPreimageNote")
+	}
+	// Now set realHtlcID and verify VerifyZenon surfaces truncation.
+	if _, _, verr := m2.VerifyZenon(t.Context(), sw2.ID, realHtlcID); verr == nil || !strings.Contains(verr.Error(), "page limit") {
+		t.Fatalf("VerifyZenon dropped truncation error: %v", verr)
+	}
+	// Anchored Refresh must cache realHtlcID's anchor and log truncatedPreimageNote.
+	l2.Zenon.HtlcID = realHtlcID
+	_ = m2.Store.Save(l2)
+	l2, err = m2.Refresh(t.Context(), sw2.ID)
+	if err != nil {
+		t.Fatalf("anchored Refresh: %v", err)
+	}
+	if l2.Zenon.CreatedAtMomentum != 1000 || l2.Zenon.CreatedAtMomentumHtlcID != realHtlcID {
+		t.Fatalf("anchor not cached properly: ts=%d id=%q", l2.Zenon.CreatedAtMomentum, l2.Zenon.CreatedAtMomentumHtlcID)
+	}
+	if !loggedOnce(l2, truncatedPreimageNote) {
+		t.Fatal("anchored Refresh did not log truncatedPreimageNote")
+	}
+
+	// 3. RPC errors during Refresh must NOT be logged as noPreimageYetNote.
+	extraBlocks = 0
+	forceRPCError = true
+	m3 := newManager(t, &stubBackend{feeRate: 2})
+	m3.Znn = m.Znn
+	sw3, _ := m3.Create(CreateParams{
+		Role: RoleParticipant, Leg: LegReceive, AmountSats: 400_000,
+		DestAddr: regtestDest, SecretHashHex: hex.EncodeToString(hash),
+		ZenonSelfAddress: f03Mine, ZenonPeerAddress: f03Attacker, ZenonAmount: "10",
+	})
+	c3, _ := BuildContract(refundKey.PKH, sw3.Key.PKH, time.Now().Add(48*time.Hour).Unix(), hash)
+	_, _ = m3.AuditContract(sw3.ID, hex.EncodeToString(c3))
+	l3, err := m3.Refresh(t.Context(), sw3.ID)
+	if err != nil {
+		t.Fatalf("Refresh on RPC error: %v", err)
+	}
+	if loggedOnce(l3, noPreimageYetNote) {
+		t.Fatal("RPC error was misreported as normal noPreimageYetNote")
+	}
+}

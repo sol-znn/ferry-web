@@ -40,6 +40,10 @@ var ErrNoResult = errors.New("the node returned no result")
 // swap's creation momentum. Callers must not present this as "not unlocked yet".
 var ErrPreimageSearchTruncated = errors.New("preimage search reached its page limit before checking older blocks")
 
+// ErrPreimageNotFound is returned when the search completed cleanly (without
+// transport errors or hitting the page limit) and no unlock matched the hash.
+var ErrPreimageNotFound = errors.New("no matching unlock found")
+
 // hasMorePages reports whether ledger.getAccountBlocksByPage has older pages
 // behind `page`.
 //
@@ -61,7 +65,7 @@ func hasMorePages(list *AccountBlockList, page, pageSize int) bool {
 	if list.Count > 0 {
 		return (page+1)*pageSize < list.Count
 	}
-	return list.More || len(list.List) >= pageSize
+	return true
 }
 
 // AccountBlock is the subset of a block this package reads. The node marshals
@@ -335,12 +339,12 @@ func (c *Client) preimageFromContract(ctx context.Context, payee string, secretH
 			"the unlock or reaching the start of the swap", ErrPreimageSearchTruncated, scanned)
 	}
 	if payee == "" {
-		return nil, fmt.Errorf("no call to the HTLC contract in the %d searched blocks reveals a "+
+		return nil, fmt.Errorf("%w: no call to the HTLC contract in the %d searched blocks reveals a "+
 			"preimage matching this swap's hash; it may not have been unlocked yet",
-			scanned)
+			ErrPreimageNotFound, scanned)
 	}
-	return nil, fmt.Errorf("no unlock paying %s reveals a preimage matching this swap's hash; "+
-		"they may not have unlocked it yet", payee)
+	return nil, fmt.Errorf("%w: no unlock paying %s reveals a preimage matching this swap's hash; "+
+		"they may not have unlocked it yet", ErrPreimageNotFound, payee)
 }
 
 // paysTo reports whether this block settles anything to `addr`.

@@ -308,8 +308,21 @@ func TestFindPreimagePagesPastFalseMoreAndReportsTruncation(t *testing.T) {
 	// If sinceMomentumUnix=1600 was reached on page 1 (oldest block 1550 < 1600),
 	// stopping is NOT truncation.
 	_, err = c.FindPreimageSince(t.Context(), payee, hash, 1600, 2, 5)
-	if err == nil || errors.Is(err, ErrPreimageSearchTruncated) {
-		t.Fatalf("expected clean non-truncated miss after reaching anchor, got %v", err)
+	if !errors.Is(err, ErrPreimageNotFound) || errors.Is(err, ErrPreimageSearchTruncated) {
+		t.Fatalf("expected clean ErrPreimageNotFound after reaching anchor, got %v", err)
+	}
+
+	// Unconfirmed tip blocks (nil ConfirmationDetail) must not prematurely
+	// trigger the anchor cutoff, and an exact-multiple chain (count == pageSize)
+	// must stop cleanly on page 0 without reporting truncation.
+	contractBlocks[0].ConfirmationDetail = nil
+	got, err = c.FindPreimageSince(t.Context(), payee, hash, 1400, 3, 5)
+	if err != nil || string(got) != string(secret) {
+		t.Fatalf("unconfirmed tip block broke anchored search: got %x (%v)", got, err)
+	}
+	exactList := &AccountBlockList{List: contractBlocks[:5], Count: 5, More: false}
+	if hasMorePages(exactList, 0, 5) {
+		t.Fatal("hasMorePages returned true for an exact-multiple single page (count == pageSize)")
 	}
 }
 
