@@ -129,6 +129,26 @@ const contractIn = ref('')
 const htlcIn = ref('')
 const secretIn = ref('')
 const destIn = ref('')
+const bumpFeeRate = ref('')
+
+// Clear any typed replacement rate once the spend confirms or drops so a stale
+// number never lingers invisibly into a later action.
+watch(
+  () => props.swap.spendPending,
+  (pending) => {
+    if (!pending) bumpFeeRate.value = ''
+  },
+)
+
+function parsedBumpFee(): number | undefined {
+  const raw = bumpFeeRate.value.trim()
+  if (!raw) return undefined
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new Error('Fee rate must be a positive number of sat/vB (or leave blank for auto).')
+  }
+  return n
+}
 
 // A verification result describes one HTLC id at one moment; leaving it on the
 // card would keep showing "verified" beside a leg since re-checked and refused.
@@ -335,22 +355,34 @@ const canRedeem = computed(
     Boolean(props.swap.funding) &&
     Boolean(props.swap.fundingBound) &&
     Boolean(props.swap.secretHex) &&
-    props.swap.state !== 'redeemed' &&
+    (props.swap.state !== 'redeemed' || Boolean(props.swap.spendPending)) &&
+    !(props.swap.state === 'refunded' && !props.swap.spendPending) &&
+    !(
+      props.swap.state === 'refunded' &&
+      props.swap.role === 'initiator' &&
+      !props.swap.secretPublished
+    ) &&
     !props.swap.redeemHeldForShortFunding,
 )
-// Only one shape needs the preimage typed in: the participant who created the
-// Zenon HTLC. The initiator unlocking it publishes the preimage on Zenon, and
-// unlocking DELETES the entry, so it cannot be read back. Every other shape
-// either already holds the secret or picks it up from Bitcoin automatically.
-// It is also strictly an AFTER: the preimage this asks for only becomes public
-// when the counterparty unlocks the HTLC, and there is nothing to unlock until
-// the HTLC has been created. Offered before that, it asks for a secret nobody
-// on either side is holding yet.
-const needsSecret = computed(
+// Manual preimage paste fallback for both participant shapes:
+//  - participant receiving BTC learns the secret from the counterparty's Zenon
+//    unlock (after creating the Zenon HTLC);
+//  - participant sending BTC learns the secret from the counterparty's Bitcoin
+//    redeem (after funding is seen or broadcast, in case Esplora is lagging).
+const needsSecret = computed(() => {
+  if (props.swap.secretHex) return false
+  if (props.swap.secretArrivesOnZenon) return Boolean(props.swap.zenon?.htlcId)
+  return (
+    props.swap.leg === 'send' &&
+    props.swap.role === 'participant' &&
+    Boolean(props.swap.funding || props.swap.fundingBroadcast) &&
+    !(props.swap.state === 'refunded' && !props.swap.spendPending)
+  )
+})
+const canRefund = computed(
   () =>
-    props.swap.secretArrivesOnZenon && !props.swap.secretHex && Boolean(props.swap.zenon?.htlcId),
+    props.swap.refundable && (props.swap.state !== 'refunded' || Boolean(props.swap.spendPending)),
 )
-const canRefund = computed(() => props.swap.refundable && props.swap.state !== 'refunded')
 
 // The commands are recomputed rather than called twice in the template: the
 // <pre> and the copy button have to hand over the same text, and calling the
@@ -798,7 +830,14 @@ async function autoStep() {
     return
   }
 
-  if (canRedeem.value && destForSpend.value && props.swap.funding?.confirmed) {
+  if (
+    canRedeem.value &&
+    props.swap.state !== 'redeemed' &&
+    props.swap.state !== 'refunded' &&
+    !props.swap.spendPending &&
+    destForSpend.value &&
+    props.swap.funding?.confirmed
+  ) {
     if (!autoMode.claim(props.swap.id, 'redeem')) return
     await runAndTell('redeemed the Bitcoin contract, which publishes the preimage on Bitcoin', () =>
       api.redeem(props.swap.id, destForSpend.value, settings.value),
@@ -806,6 +845,24 @@ async function autoStep() {
     if (error.value) autoMode.halt(props.swap.id, error.value)
   }
 }
+
+// If an unconfirmed redeem is evicted from the mempool and Refresh returns the
+// swap to funded/expired, release the one-shot redeem claim so Auto Mode can
+// rebroadcast once at current fee rates instead of stalling past the timelock.
+watch(
+  () => [props.swap.state, Boolean(props.swap.spendPending)] as const,
+  ([nextState, nextPending], prev) => {
+    if (
+      prev &&
+      prev[0] === 'redeemed' &&
+      prev[1] &&
+      !nextPending &&
+      (nextState === 'funded' || nextState === 'expired')
+    ) {
+      autoMode.release(props.swap.id, 'redeem')
+    }
+  },
+)
 
 // The swap arriving from a reload with a new field on it is what makes a step
 // possible, and nothing in this component is called at that moment — so the
@@ -1563,17 +1620,31 @@ async function downloadRecovery() {
           <h4 class="flex items-center gap-1.5 text-sm font-semibold">
             Paste the preimage they revealed
             <InfoTip label="Where the preimage comes from">
-              <p>
-                You created the Zenon HTLC and the counterparty holds the secret. When they unlock
-                it the preimage becomes public on Zenon — but unlocking deletes the entry, so it
-                cannot simply be read back off it afterwards.
-              </p>
-              <p>
-                Ferry looks for it every minute: when the entry goes missing it finds the
-                transaction that removed it and reads the preimage out of that, so this field is
-                usually filled in for you. It is here for when that search comes up empty — and
-                either way the value is only accepted if it hashes to this swap's secret hash.
-              </p>
+              <template v-if="swap.secretArrivesOnZenon">
+                <p>
+                  You created the Zenon HTLC and the counterparty holds the secret. When they unlock
+                  it the preimage becomes public on Zenon — but unlocking deletes the entry, so it
+                  cannot simply be read back off it afterwards.
+                </p>
+                <p>
+                  Ferry looks for it every minute: when the entry goes missing it finds the
+                  transaction that removed it and reads the preimage out of that, so this field is
+                  usually filled in for you. It is here for when that search comes up empty — and
+                  either way the value is only accepted if it hashes to this swap's secret hash.
+                </p>
+              </template>
+              <template v-else>
+                <p>
+                  The counterparty learns the secret first and reveals it when redeeming your
+                  Bitcoin contract. Ferry extracts it automatically on Refresh, including when a
+                  funding was already spent between polls.
+                </p>
+                <p>
+                  If your Bitcoin node is unreachable or lagging, you can paste the preimage from a
+                  block explorer here to unlock your Zenon HTLC right away — it is only accepted if
+                  it hashes to this swap's secret hash.
+                </p>
+              </template>
               <p>
                 It is never sent over a session, by either side. A preimage that arrives in a
                 message is a preimage somebody could have made up; one taken off the chain was
@@ -1662,9 +1733,69 @@ async function downloadRecovery() {
         </p>
       </Note>
 
+      <!-- Unconfirmed spend warning: a redeem or refund sitting in the mempool
+           is still replaceable until mined. Copy differs for the side that owns
+           the spend versus the side observing the counterparty's spend. -->
+      <Note
+        v-if="swap.spendPending"
+        variant="warn"
+        :summary="
+          swap.state === 'redeemed'
+            ? swap.leg === 'receive'
+              ? 'Redeem broadcast — waiting for confirmation on Bitcoin'
+              : 'Counterparty redeem seen — waiting for confirmation on Bitcoin'
+            : swap.leg === 'send'
+              ? 'Refund broadcast — waiting for confirmation on Bitcoin'
+              : 'Counterparty refund seen — waiting for confirmation on Bitcoin'
+        "
+      >
+        <p v-if="swap.state === 'redeemed' && swap.leg === 'receive'">
+          Transaction
+          <span class="font-mono break-all">{{ swap.spendTxid || swap.redeemTx?.txid }}</span>
+          is still unconfirmed in the mempool (contract timelock:
+          <span class="font-mono">{{ until(swap.lockTimeAt) }}</span> at
+          <span class="font-mono">{{ stamp(swap.lockTimeAt) }}</span
+          >). If fees rise before the timelock, the counterparty can broadcast a higher-fee refund —
+          bump the fee below so it confirms first.
+        </p>
+        <p v-else-if="swap.state === 'redeemed'">
+          The counterparty's redeem transaction
+          <span class="font-mono break-all">{{ swap.spendTxid }}</span>
+          is still unconfirmed in the mempool. The preimage has already been extracted; Ferry keeps
+          watching until the spend confirms on Bitcoin.
+        </p>
+        <p v-else-if="swap.leg === 'send'">
+          Refund transaction
+          <span class="font-mono break-all">{{ swap.spendTxid || swap.refundTx?.txid }}</span> is
+          still unconfirmed in the mempool. Until it confirms, the counterparty could still replace
+          it with a higher-fee redeem (revealing the preimage) — Ferry keeps watching automatically,
+          and you can bump the refund fee below.
+        </p>
+        <p v-else-if="swap.role === 'initiator' && !swap.secretPublished">
+          The counterparty's refund transaction
+          <span class="font-mono break-all">{{ swap.spendTxid }}</span> is unconfirmed in the
+          mempool. Do not broadcast a redeem now: revealing your secret into a losing refund race
+          exposes your Zenon HTLC as well. Let their refund confirm and reclaim your Zenon HTLC
+          after expiry.
+        </p>
+        <p v-else>
+          The counterparty's refund transaction
+          <span class="font-mono break-all">{{ swap.spendTxid }}</span> is still unconfirmed in the
+          mempool. Because the preimage is already public, you can still attempt a higher-fee redeem
+          below before their refund confirms.
+        </p>
+      </Note>
+
       <!-- Actions, loudest first: the one thing this swap can do now, then the
            ones that are always available. -->
-      <div class="flex flex-wrap gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <Input
+          v-if="canRedeem || canRefund"
+          v-model="bumpFeeRate"
+          inputmode="decimal"
+          placeholder="fee sat/vB (auto)"
+          class="h-9 w-36 font-mono text-xs tabular-nums"
+        />
         <!-- A redeem is announced because it is how the preimage reaches the
              other side: it goes into the witness of this transaction, and their
              browser reads it out of there. Telling them to look is not telling
@@ -1675,23 +1806,31 @@ async function downloadRecovery() {
           @click="
             runAndTell(
               'redeemed the Bitcoin contract, which publishes the preimage on Bitcoin',
-              () => api.redeem(swap.id, destForSpend, settings),
+              () => api.redeem(swap.id, destForSpend, settings, parsedBumpFee()),
             )
           "
         >
-          Redeem with secret
+          {{
+            swap.state === 'redeemed' && swap.spendPending
+              ? 'Bump redeem fee'
+              : 'Redeem with secret'
+          }}
         </Button>
         <Button
           v-if="canRefund"
           variant="destructive"
           :disabled="chainBlocked || !destForSpend"
           @click="
-            runAndTell('refunded the Bitcoin contract — this swap is over', () =>
-              api.refund(swap.id, destForSpend, settings),
+            runAndTell('refunded the Bitcoin contract — waiting for confirmation', () =>
+              api.refund(swap.id, destForSpend, settings, parsedBumpFee()),
             )
           "
         >
-          Refund (timelock expired)
+          {{
+            swap.state === 'refunded' && swap.spendPending
+              ? 'Bump refund fee'
+              : 'Refund (timelock expired)'
+          }}
         </Button>
         <Button
           variant="outline"

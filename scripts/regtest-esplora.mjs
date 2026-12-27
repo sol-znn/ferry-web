@@ -97,10 +97,14 @@ const sats = (btc) => Math.round(btc * 1e8)
 let outs = new Map()
 /** Confirmed: address -> Set of outpoints. */
 let byAddr = new Map()
+/** Confirmed: address -> Set of txids (both funding and spending). */
+let txsByAddr = new Map()
 /** Confirmed: outpoint -> {txid, vin, status} of the transaction spending it. */
 let spent = new Map()
 /** Confirmed: txid -> the status of the block it is in. */
 let txStatus = new Map()
+/** Confirmed: txid -> Esplora-shaped tx summary ({txid, status, vin, vout}). */
+let txSummaries = new Map()
 /** height -> block hash, kept so a regtest reorg or wipe is noticed. */
 let hashAt = new Map()
 let scanned = 0
@@ -109,7 +113,9 @@ let scanned = 0
 let memTx = new Map() // txid -> decoded tx
 let memOuts = new Map()
 let memByAddr = new Map()
+let memTxsByAddr = new Map()
 let memSpent = new Map()
+let memSummaries = new Map()
 
 function addOut(outMap, addrMap, txid, vout, value, addr, status) {
   outMap.set(key(txid, vout), {value, addr, status})
@@ -118,23 +124,48 @@ function addOut(outMap, addrMap, txid, vout, value, addr, status) {
 }
 
 /** Index one decoded transaction into the given layer. */
-function indexTx(tx, status, outMap, addrMap, spentMap) {
+function indexTx(tx, status, outMap, addrMap, spentMap, summaryMap, txByAddrMap) {
+  const vinSummary = tx.vin.map((vin) => ({
+    txid: vin.txid ?? '',
+    vout: vin.vout ?? 0,
+    scriptsig: vin.scriptSig?.hex ?? '',
+    sequence: vin.sequence ?? 0,
+  }))
+  const voutSummary = tx.vout.map((vout) => ({
+    scriptpubkey: vout.scriptPubKey?.hex ?? '',
+    scriptpubkey_address: vout.scriptPubKey?.address ?? '',
+    value: sats(vout.value),
+  }))
+  summaryMap.set(tx.txid, {txid: tx.txid, status, vin: vinSummary, vout: voutSummary})
+
+  const linkAddr = (addr) => {
+    if (!addr) return
+    if (!txByAddrMap.has(addr)) txByAddrMap.set(addr, new Set())
+    txByAddrMap.get(addr).add(tx.txid)
+  }
+
   tx.vin.forEach((vin, i) => {
     if (!vin.txid) return // coinbase
-    spentMap.set(key(vin.txid, vin.vout), {txid: tx.txid, vin: i, status})
+    const prevKey = key(vin.txid, vin.vout)
+    spentMap.set(prevKey, {txid: tx.txid, vin: i, status})
+    const prevOut = outs.get(prevKey) ?? memOuts.get(prevKey)
+    if (prevOut?.addr) linkAddr(prevOut.addr)
   })
   for (const vout of tx.vout) {
     const addr = vout.scriptPubKey?.address
     if (!addr) continue // bare multisig, OP_RETURN, anything unaddressable
     addOut(outMap, addrMap, tx.txid, vout.n, sats(vout.value), addr, status)
+    linkAddr(addr)
   }
 }
 
 function resetConfirmed() {
   outs = new Map()
   byAddr = new Map()
+  txsByAddr = new Map()
   spent = new Map()
   txStatus = new Map()
+  txSummaries = new Map()
   hashAt = new Map()
   scanned = 0
 }
@@ -173,7 +204,7 @@ async function syncBlocks() {
       block_time: block.time,
     }
     for (const tx of block.tx) {
-      indexTx(tx, status, outs, byAddr, spent)
+      indexTx(tx, status, outs, byAddr, spent, txSummaries, txsByAddr)
       txStatus.set(tx.txid, status)
     }
     hashAt.set(h, hash)
@@ -202,9 +233,19 @@ async function syncMempool() {
   }
   memOuts = new Map()
   memByAddr = new Map()
+  memTxsByAddr = new Map()
   memSpent = new Map()
+  memSummaries = new Map()
+  // Index outputs first so a mempool tx spending another mempool tx can find
+  // its parent output's address regardless of map iteration order.
   for (const tx of memTx.values()) {
-    indexTx(tx, UNCONFIRMED, memOuts, memByAddr, memSpent)
+    for (const vout of tx.vout) {
+      const addr = vout.scriptPubKey?.address
+      if (addr) addOut(memOuts, memByAddr, tx.txid, vout.n, sats(vout.value), addr, UNCONFIRMED)
+    }
+  }
+  for (const tx of memTx.values()) {
+    indexTx(tx, UNCONFIRMED, memOuts, memByAddr, memSpent, memSummaries, memTxsByAddr)
   }
 }
 
@@ -242,6 +283,22 @@ function addressUTXOs(addr) {
   }
   collect(byAddr, outs)
   collect(memByAddr, memOuts)
+  return result
+}
+
+function addressTxs(addr) {
+  const result = []
+  const seen = new Set()
+  const collect = (addrTxMap, summaryMap) => {
+    for (const txid of addrTxMap.get(addr) ?? []) {
+      if (seen.has(txid)) continue
+      seen.add(txid)
+      const summary = summaryMap.get(txid)
+      if (summary) result.push(summary)
+    }
+  }
+  collect(memTxsByAddr, memSummaries)
+  collect(txsByAddr, txSummaries)
   return result
 }
 
@@ -335,6 +392,11 @@ const server = http.createServer(async (req, res) => {
     if ((m = path.match(/^\/address\/([^/]+)\/utxo$/))) {
       await sync()
       return json(res, 200, addressUTXOs(m[1]))
+    }
+
+    if ((m = path.match(/^\/address\/([^/]+)\/txs$/))) {
+      await sync()
+      return json(res, 200, addressTxs(m[1]))
     }
 
     if ((m = path.match(/^\/tx\/([0-9a-fA-F]{64})\/hex$/))) {

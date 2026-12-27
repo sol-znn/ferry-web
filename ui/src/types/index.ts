@@ -171,6 +171,13 @@ export interface Swap {
   funding?: FundingOutput
   refundTx?: SpendResult
   redeemTx?: SpendResult
+  spendTxid?: string
+  /** True while the broadcast/observed Bitcoin spend is still unconfirmed in
+   *  the mempool (not terminal: Refresh keeps polling and the fee can be bumped). */
+  spendPending?: boolean
+  /** True once this browser has broadcast a Bitcoin redeem (secret is public
+   *  even if the redeem was later evicted or replaced by a pending refund). */
+  secretPublished?: boolean
   fundingBroadcast?: FundingBroadcast
 
   zenon: ZenonLeg

@@ -59,8 +59,8 @@ const error = ref('')
  */
 const risky = computed(
   () =>
-    props.swap.state !== 'redeemed' &&
-    props.swap.state !== 'refunded' &&
+    ((props.swap.state !== 'redeemed' && props.swap.state !== 'refunded') ||
+      Boolean(props.swap.spendPending)) &&
     Boolean(props.swap.contractAddr),
 )
 

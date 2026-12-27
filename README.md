@@ -618,11 +618,12 @@ already, in a form nobody had recognised as the answer.
    real expiry on either chain. A refund is only _relayable_ once the locktime
    is behind the chain's median time past, which trails real time by about an
    hour.
-5. **There is still no RBF or fee bumping.** Amounts are now quoted against the
-   fee market before funding and a refused spend names a rate that works, but a
-   refund signed cheaply and then stranded by a spike near its deadline remains
-   a real risk. The Recover page is the manual answer: rebuild at a higher rate
-   and rebroadcast.
+5. **Fee estimation relies on the configured Esplora endpoint.** Refunds are
+   rebuilt against a live fast fee estimate at broadcast time (with fallback to
+   the pre-signed refund if the estimate is excessive or unbuildable), and both
+   unconfirmed redeems and unconfirmed refunds can be fee-bumped via RBF from
+   the card until confirmed on Bitcoin. The Recover page remains the offline
+   fallback for rebuilding at any custom rate.
 6. **The Esplora backend has been exercised end to end, but not by a test that
    lives here.** Every Go test runs against fixtures or the script engine, never
    a network, and `npm run smoke` stubs the chain. The backend's live coverage

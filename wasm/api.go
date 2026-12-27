@@ -139,6 +139,12 @@ type swapView struct {
 	RefundTx *SpendResult   `json:"refundTx,omitempty"`
 	RedeemTx *SpendResult   `json:"redeemTx,omitempty"`
 
+	// SpendTxID and SpendPending track whether the observed/broadcast Bitcoin
+	// spend is still unconfirmed in the mempool (can be replaced or fee-bumped).
+	SpendTxID       string `json:"spendTxid,omitempty"`
+	SpendPending    bool   `json:"spendPending,omitempty"`
+	SecretPublished bool   `json:"secretPublished,omitempty"`
+
 	// FundingBroadcast is a payment already sent to the contract from this
 	// browser. The card uses it to stop offering to send a second one.
 	FundingBroadcast *FundingBroadcast `json:"fundingBroadcast,omitempty"`
@@ -169,11 +175,13 @@ func view(sw *Swap) *swapView {
 		ContractAddr:  sw.ContractAddr,
 		LockTime:      sw.LockTime,
 		LockTimeAt:    time.Unix(sw.LockTime, 0).UTC().Format(time.RFC3339),
-		// Terminal states are excluded: the output is gone, so offering a
-		// refund button on a swap already redeemed or refunded only produces a
-		// broadcast the network refuses.
+		// Confirmed terminal states are excluded: the output is gone, so
+		// offering a refund button on a confirmed spend only produces a
+		// broadcast the network refuses. An unconfirmed refund stays
+		// refundable so the user can rebroadcast at a higher fee rate.
 		Refundable: sw.Leg == LegSend && sw.Funding != nil &&
-			sw.State != StateRedeemed && sw.State != StateRefunded &&
+			((sw.State != StateRedeemed && sw.State != StateRefunded) ||
+				(sw.State == StateRefunded && sw.SpendPending)) &&
 			time.Now().Unix() >= sw.LockTime,
 		Active:             sw.Active(),
 		Archived:           sw.Archived,
@@ -194,6 +202,9 @@ func view(sw *Swap) *swapView {
 		FundingBroadcast:          sw.FundingBroadcast,
 		RefundTx:                  sw.RefundTx,
 		RedeemTx:                  sw.RedeemTx,
+		SpendTxID:                 sw.SpendTxID,
+		SpendPending:              sw.SpendPending,
+		SecretPublished:           sw.SecretPublished,
 		Zenon:                     sw.Zenon,
 		Events:                    sw.Events,
 		FundingBound:              sw.FundingBound(),
@@ -600,6 +611,7 @@ func handleRefresh(ctx context.Context, a *API, body []byte) (any, error) {
 type spendReq struct {
 	ID       string   `json:"id"`
 	DestAddr string   `json:"destAddr"`
+	FeeRate  float64  `json:"feeRate,omitempty"`
 	Settings Settings `json:"settings"`
 }
 
@@ -609,7 +621,7 @@ func handleRedeem(ctx context.Context, a *API, body []byte) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	sw, err := mgr.Redeem(ctx, req.ID, req.DestAddr)
+	sw, err := mgr.RedeemAt(ctx, req.ID, req.DestAddr, req.FeeRate)
 	if err != nil {
 		return nil, err
 	}
@@ -622,7 +634,7 @@ func handleRefund(ctx context.Context, a *API, body []byte) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	sw, err := mgr.Refund(ctx, req.ID, req.DestAddr)
+	sw, err := mgr.RefundAt(ctx, req.ID, req.DestAddr, req.FeeRate)
 	if err != nil {
 		return nil, err
 	}

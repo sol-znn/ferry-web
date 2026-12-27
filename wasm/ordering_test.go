@@ -338,30 +338,42 @@ func TestPickFunding(t *testing.T) {
 		{TxID: "real", Vout: 1, Value: want},
 		{TxID: "spam", Vout: 0, Value: 1000},
 	}
-	if got := pickFunding(utxos, want); got == nil || got.TxID != "real" {
+	if got := pickFunding(utxos, want, ""); got == nil || got.TxID != "real" {
 		t.Errorf("picked %+v, want the output covering the agreed amount", got)
 	}
 	// Nothing covers it: take the largest rather than whatever came first.
 	short := []chain.UTXO{{TxID: "a", Value: 600}, {TxID: "b", Value: 90_000}}
-	if got := pickFunding(short, want); got == nil || got.TxID != "b" {
+	if got := pickFunding(short, want, ""); got == nil || got.TxID != "b" {
 		t.Errorf("picked %+v, want the largest of the short outputs", got)
 	}
-	// Two that both cover: take the larger.
+	// Two unconfirmed that both cover: take the larger unless one matches our broadcast.
 	both := []chain.UTXO{{TxID: "a", Value: want}, {TxID: "b", Value: want + 1}}
-	if got := pickFunding(both, want); got == nil || got.TxID != "b" {
+	if got := pickFunding(both, want, ""); got == nil || got.TxID != "b" {
 		t.Errorf("picked %+v, want the larger covering output", got)
 	}
-	if pickFunding(nil, want) != nil {
+	if got := pickFunding(both, want, "a"); got == nil || got.TxID != "a" {
+		t.Errorf("picked %+v, want our own FundingBroadcast output", got)
+	}
+	// Confirmed covering output beats a larger unconfirmed one.
+	confVsUnconf := []chain.UTXO{
+		{TxID: "unconf", Value: want + 5000, Status: chain.Status{Confirmed: false}},
+		{TxID: "conf", Value: want, Status: chain.Status{Confirmed: true, BlockHeight: 100}},
+	}
+	if got := pickFunding(confVsUnconf, want, "unconf"); got == nil || got.TxID != "conf" {
+		t.Errorf("picked %+v, want confirmed covering output", got)
+	}
+	if pickFunding(nil, want, "") != nil {
 		t.Error("found funding in an empty utxo set")
 	}
-	if pickFunding([]chain.UTXO{{TxID: "z", Value: 0}}, want) != nil {
+	if pickFunding([]chain.UTXO{{TxID: "z", Value: 0}}, want, "") != nil {
 		t.Error("treated a zero-value output as funding")
 	}
 }
 
 func TestFundingIsOpen(t *testing.T) {
-	full := &FundingOutput{Value: 400_000}
-	dust := &FundingOutput{Value: 600}
+	fullConf := &FundingOutput{Value: 400_000, Confirmed: true}
+	fullUnconf := &FundingOutput{Value: 400_000, Confirmed: false}
+	dust := &FundingOutput{Value: 600, Confirmed: true}
 	cases := []struct {
 		name string
 		sw   *Swap
@@ -369,10 +381,13 @@ func TestFundingIsOpen(t *testing.T) {
 	}{
 		{"nothing seen yet", &Swap{AmountSats: 400_000}, true},
 		{"only dust so far", &Swap{AmountSats: 400_000, Funding: dust, State: StateFunded}, true},
-		{"fully funded", &Swap{AmountSats: 400_000, Funding: full, State: StateFunded}, false},
+		{"unconfirmed full funding stays open for rescanning", &Swap{AmountSats: 400_000, Funding: fullUnconf, State: StateFunded}, true},
+		{"confirmed full funding", &Swap{AmountSats: 400_000, Funding: fullConf, State: StateFunded}, false},
 		{"already redeemed", &Swap{AmountSats: 400_000, Funding: dust, State: StateRedeemed}, false},
 		{"already refunded", &Swap{AmountSats: 400_000, Funding: dust, State: StateRefunded}, false},
-		{"redeem broadcast", &Swap{AmountSats: 400_000, Funding: dust, RedeemTx: &SpendResult{}}, false},
+		{"redeem broadcast over confirmed funding", &Swap{AmountSats: 400_000, Funding: dust, State: StateRedeemed, SpendPending: true, RedeemTx: &SpendResult{}}, false},
+		{"dropped redeem over confirmed short funding reopens scan", &Swap{AmountSats: 400_000, Funding: dust, State: StateFunded, RedeemTx: &SpendResult{}}, true},
+		{"pending redeem over unconfirmed funding stays open", &Swap{AmountSats: 400_000, Funding: fullUnconf, State: StateRedeemed, SpendPending: true, RedeemTx: &SpendResult{}}, true},
 	}
 	for _, c := range cases {
 		if got := fundingIsOpen(c.sw); got != c.want {

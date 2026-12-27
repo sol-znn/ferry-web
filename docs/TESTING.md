@@ -554,10 +554,10 @@ once, for real. Do not attempt it until stage 2 has passed in both directions.
 
 Differences that matter, and they are the whole point of running this stage:
 
-1. **Fee estimation is one lookup at build time, with no RBF and no bumping**
-   (README gap 5). Fund the contract at a fee rate that confirms comfortably —
-   not the minimum your wallet offers. A redeem that sits unconfirmed while a
-   timelock approaches is the failure mode with teeth.
+1. **Fee estimation relies on your configured Esplora endpoint** (README gap 5).
+   Fund the contract at a fee rate that confirms comfortably — not the minimum
+   your wallet offers. If a redeem or refund sits unconfirmed while a timelock
+   approaches, use the card's RBF fee-bump control until it confirms.
 2. **Check the fee Ferry chose for the redeem** before broadcasting, against
    `mempool.space`. Record it. If it is badly off, that is a finding.
 3. **48 hours is real.** The initiator's leg genuinely runs for two days, and
