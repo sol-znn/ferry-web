@@ -158,6 +158,20 @@ export interface Swap {
    *  are one rule. */
   fundingCommitted: boolean
   fundingCommitBlocker?: string
+  /** Why this side must not pay its send-leg Bitcoin contract yet (contract
+   *  timelock past/near expiry, or when Bitcoin is the participant's leg, the
+   *  initiator's Zenon HTLC is missing, unverified, expired, near expiry, or
+   *  out of order). Computed in Go (Swap.BtcFundingBlockerAt) so the card,
+   *  progress line, Auto Mode, and btcFundingCheck share one rule. */
+  btcFundingBlocker?: string
+  btcFundingBlockerReason?:
+    | 'btc_expired'
+    | 'btc_near_expiry'
+    | 'zenon_missing'
+    | 'zenon_unverified'
+    | 'zenon_expired'
+    | 'zenon_near_expiry'
+    | 'zenon_ordering'
   /** Terms of the Zenon leg this swap never recorded, so no HTLC can verify
    *  against it: which field, and why. The card's repair form is built from
    *  this rather than from its own reading of the fields, so it and Go cannot

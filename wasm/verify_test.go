@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -761,5 +762,409 @@ func TestOfferZenonFieldsAreValidatedAtDecode(t *testing.T) {
 		if _, err := DecodeOffer(enc); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+// Participant Bitcoin funding must be blocked until the initiator's Zenon HTLC
+// exists, is verified, and has safe remaining life, and send-leg Bitcoin
+// funding for either role must be blocked once the contract's own locktime is
+// past or too close. Live btcFundingCheck must re-verify the HTLC on-chain and
+// withdraw stale verdicts when the HTLC was reclaimed or is near expiry.
+func TestBtcFundingBlockerAndLiveCheck(t *testing.T) {
+	_, hash, _ := NewSecret()
+	const htlcID = "abababababababababababababababababababababababababababababababab"
+	now := time.Now().Unix()
+
+	htlcLive := true
+	htlcHTTP503 := false
+	var waitUntilUnix atomic.Int64
+	htlcExp := now + 30*3600
+	htlcAmt := "1000000000"
+	htlcExistedInLedger := true
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		reply := func(res any) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": res})
+		}
+		switch req.Method {
+		case "embedded.htlc.getById":
+			if htlcHTTP503 {
+				http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			if !htlcLive {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0", "id": req.ID,
+					"error": map[string]any{"code": -32000, "message": "data non existent"},
+				})
+				return
+			}
+			reply(map[string]any{
+				"id": htlcID, "timeLocked": f03Attacker, "hashLocked": f03Mine,
+				"tokenStandard": znn.ZnnTokenStandard, "amount": htlcAmt,
+				"expirationTime": htlcExp, "hashType": 1, "keyMaxSize": 32,
+				"hashLock": base64.StdEncoding.EncodeToString(hash),
+			})
+		case "ledger.getAccountBlockByHash":
+			if !htlcExistedInLedger {
+				reply(nil)
+				return
+			}
+			reply(map[string]any{"hash": htlcID, "toAddress": znn.HtlcContractAddress, "address": f03Attacker})
+		case "ledger.getFrontierMomentum":
+			reply(map[string]any{"timestamp": now, "height": 100})
+		case "embedded.token.getByZts":
+			if until := waitUntilUnix.Load(); until > 0 {
+				for time.Now().Unix() < until {
+					time.Sleep(25 * time.Millisecond)
+				}
+			}
+			reply(map[string]any{"tokenStandard": znn.ZnnTokenStandard, "decimals": 8, "symbol": "ZNN"})
+		default:
+			reply(nil)
+		}
+	}))
+	t.Cleanup(node.Close)
+
+	a := &API{Store: NewStore(NewMemStorage())}
+	peerKey := mustKey(t)
+	mkPart := func(id string, lock int64, z ZenonLeg) *Swap {
+		myKey := mustKey(t)
+		var contract []byte
+		if lock > 0 {
+			contract, _ = BuildContract(myKey.PKH, peerKey.PKH, lock, hash)
+		}
+		sw := &Swap{
+			ID: id, Network: "regtest", Role: RoleParticipant, Leg: LegSend,
+			State: StateAwaitingFunding, Key: myKey, CounterpartyPKH: peerKey.PKH,
+			SecretHash: hash, AmountSats: 400_000, DestAddr: regtestDest,
+			LockTime: lock, Contract: contract, ContractAddr: "2NtestContractAddr",
+			Zenon: z,
+		}
+		if err := a.Store.Save(sw); err != nil {
+			t.Fatalf("Save %s: %v", id, err)
+		}
+		return sw
+	}
+	checkReqOpts := func(id, net, znnURL string, allowResend bool) ([]byte, error) {
+		body, _ := json.Marshal(map[string]any{
+			"id":          id,
+			"allowResend": allowResend,
+			"settings":    map[string]any{"network": net, "znnUrl": znnURL},
+		})
+		res, err := handleBtcFundingCheck(t.Context(), a, body)
+		if err != nil {
+			return nil, err
+		}
+		raw, _ := json.Marshal(res)
+		return raw, nil
+	}
+	checkReq := func(id, znnURL string) ([]byte, error) {
+		return checkReqOpts(id, "regtest", znnURL, false)
+	}
+
+	lockOK := now + 24*3600
+	baseZ := ZenonLeg{SelfAddress: f03Mine, PeerAddress: f03Attacker, AmountDisplay: "10", TokenStandard: znn.ZnnTokenStandard}
+
+	// 1. Participant with no Zenon HTLC -> blocked ("zenon_missing") in both
+	// BtcFundingBlockerAt and view().
+	swMissing := mkPart("bb01000000000001", lockOK, baseZ)
+	if v := view(swMissing); v.BtcFundingBlockerReason != "zenon_missing" || v.BtcFundingBlocker == "" {
+		t.Fatalf("missing HTLC view = (%q, %q), want zenon_missing", v.BtcFundingBlockerReason, v.BtcFundingBlocker)
+	}
+	if _, err := checkReq(swMissing.ID, node.URL); err == nil {
+		t.Fatal("btcFundingCheck allowed funding with no Zenon HTLC")
+	}
+
+	// 2. Participant with unverified Zenon HTLC (WITH valid ExpirationTime set,
+	// so ONLY !s.Zenon.Verified triggers!) -> blocked ("zenon_unverified").
+	zUnv := baseZ
+	zUnv.HtlcID = htlcID
+	zUnv.ExpirationTime = htlcExp
+	swUnv := mkPart("bb01000000000002", lockOK, zUnv)
+	if r, _ := swUnv.BtcFundingBlockerAt(time.Unix(now, 0)); r != "zenon_unverified" {
+		t.Fatalf("unverified HTLC (with ExpirationTime) reason = %q, want zenon_unverified", r)
+	}
+	if _, err := checkReq(swUnv.ID, node.URL); err == nil {
+		t.Fatal("btcFundingCheck allowed funding with unverified Zenon HTLC")
+	}
+
+	// 3. Participant with stale Verified=true whose HTLC was reclaimed on chain
+	// (existed in ledger, gone from contract) -> btcFundingCheck refuses AND
+	// withdraws Verified with VerifyPending=false.
+	zVer := baseZ
+	zVer.HtlcID = htlcID
+	zVer.Verified = true
+	zVer.ExpirationTime = htlcExp
+	swStale := mkPart("bb01000000000003", lockOK, zVer)
+	htlcLive = false
+	htlcExistedInLedger = true
+	if _, err := checkReq(swStale.ID, node.URL); err == nil {
+		t.Fatal("btcFundingCheck allowed funding after HTLC was reclaimed")
+	}
+	reloaded, _ := a.Store.Load(swStale.ID)
+	if reloaded.Zenon.Verified || reloaded.Zenon.VerifyPending {
+		t.Fatalf("reclaimed HTLC left verified=%v pending=%v, want false/false",
+			reloaded.Zenon.Verified, reloaded.Zenon.VerifyPending)
+	}
+	// If the node has never seen the tx (lagging node, !fate.Existed), withdraw
+	// Verified but keep VerifyPending=true so auto-refresh retries.
+	swLag := mkPart("bb0100000000003b", lockOK, zVer)
+	htlcExistedInLedger = false
+	if _, err := checkReq(swLag.ID, node.URL); err == nil {
+		t.Fatal("btcFundingCheck allowed funding against lagging node")
+	}
+	reloadedLag, _ := a.Store.Load(swLag.ID)
+	if reloadedLag.Zenon.Verified || !reloadedLag.Zenon.VerifyPending {
+		t.Fatalf("lagging node left verified=%v pending=%v, want false/true",
+			reloadedLag.Zenon.Verified, reloadedLag.Zenon.VerifyPending)
+	}
+
+	// A transient HTTP 503 on getById (while the create tx exists in the ledger)
+	// must NOT be classified as "no longer in the contract": it withdraws
+	// Verified and keeps VerifyPending=true so auto-refresh retries.
+	sw503 := mkPart("bb0100000000003c", lockOK, zVer)
+	htlcLive = true
+	htlcExistedInLedger = true
+	htlcHTTP503 = true
+	if _, err := checkReq(sw503.ID, node.URL); err == nil {
+		t.Fatal("btcFundingCheck allowed funding on HTTP 503")
+	} else if strings.Contains(err.Error(), "no longer in the contract") {
+		t.Fatalf("HTTP 503 was misreported as reclaimed/unlocked: %v", err)
+	}
+	reloaded503, _ := a.Store.Load(sw503.ID)
+	if reloaded503.Zenon.Verified || !reloaded503.Zenon.VerifyPending {
+		t.Fatalf("HTTP 503 left verified=%v pending=%v, want false/true",
+			reloaded503.Zenon.Verified, reloaded503.Zenon.VerifyPending)
+	}
+	htlcHTTP503 = false
+
+	// 4. Live mismatch when stored record looks completely healthy (stored
+	// ExpirationTime = now+30h, Verified=true), but LIVE node reports short
+	// amount -> passes static check and is caught by live VerifyZenon!
+	htlcLive = true
+	htlcExistedInLedger = true
+	htlcExp = now + 30*3600
+	htlcAmt = "500000000" // 5 ZNN instead of agreed 10 ZNN
+	swLiveBad := mkPart("bb01000000000004", lockOK, zVer)
+	if r, d := swLiveBad.BtcFundingBlockerAt(time.Unix(now, 0)); r != "" {
+		t.Fatalf("stored-healthy swap blocked statically: (%q, %q)", r, d)
+	}
+	if _, err := checkReq(swLiveBad.ID, node.URL); err == nil || !strings.Contains(err.Error(), "live re-check") {
+		t.Fatalf("btcFundingCheck missed live amount mismatch: %v", err)
+	}
+	reloadedLive, _ := a.Store.Load(swLiveBad.ID)
+	if reloadedLive.Zenon.Verified {
+		t.Fatal("live VerifyZenon failure did not clear Verified on stored swap")
+	}
+	htlcAmt = "1000000000"
+
+	// 4b. Static Zenon blockers: zenon_expired, zenon_near_expiry, zenon_ordering,
+	// and participant <2h Bitcoin floor (btc_near_expiry) + missing locktime.
+	zExp := zVer
+	zExp.ExpirationTime = now - 60
+	swZExp := mkPart("bb01000000000041", lockOK, zExp)
+	if r, _ := swZExp.BtcFundingBlockerAt(time.Unix(now, 0)); r != "zenon_expired" {
+		t.Fatalf("expired Zenon reason = %q, want zenon_expired", r)
+	}
+	zNear := zVer
+	zNear.ExpirationTime = now + 1800
+	swZNear := mkPart("bb01000000000042", lockOK, zNear)
+	if r, _ := swZNear.BtcFundingBlockerAt(time.Unix(now, 0)); r != "zenon_near_expiry" {
+		t.Fatalf("near-expiry Zenon reason = %q, want zenon_near_expiry", r)
+	}
+	zOrd := zVer
+	zOrd.ExpirationTime = lockOK + 3600 // only 1h after lockOK (< 2h MinLegGap)
+	swZOrd := mkPart("bb01000000000043", lockOK, zOrd)
+	if r, _ := swZOrd.BtcFundingBlockerAt(time.Unix(now, 0)); r != "zenon_ordering" {
+		t.Fatalf("ordering-violating Zenon reason = %q, want zenon_ordering", r)
+	}
+	swPartNearBTC := mkPart("bb01000000000044", now+1800, zVer)
+	if r, _ := swPartNearBTC.BtcFundingBlockerAt(time.Unix(now, 0)); r != "btc_near_expiry" {
+		t.Fatalf("participant <2h BTC locktime reason = %q, want btc_near_expiry", r)
+	}
+	swNoLock := mkPart("bb01000000000045", 0, zVer)
+	if r, _ := swNoLock.BtcFundingBlockerAt(time.Unix(now, 0)); r != "btc_expired" {
+		t.Fatalf("missing locktime reason = %q, want btc_expired", r)
+	}
+	// Contract script locktime takes precedence over stored LockTime if they disagree.
+	swDisagree := mkPart("bb01000000000046", now-600, zVer)
+	swDisagree.LockTime = lockOK // stale/edited future LockTime, but contract bytes are expired
+	if r, _ := swDisagree.BtcFundingBlockerAt(time.Unix(now, 0)); r != "btc_expired" {
+		t.Fatalf("contract-vs-LockTime disagreement trusted LockTime: %q", r)
+	}
+
+	// 5. Unfunded participant contract whose Bitcoin LockTime has ALREADY passed:
+	// VerifyZenon MUST refuse it cleanly (not pending), whereas once Funding or
+	// FundingBroadcast IS set, RejectReason MUST NOT fire (so a participant who
+	// already paid can still verify/unlock their ZNN).
+	htlcExp = now + 2*3600 + 300
+	lockPast := now - 600
+	swPast := mkPart("bb01000000000005", lockPast, baseZ)
+	if r, _ := swPast.BtcFundingBlockerAt(time.Unix(now, 0)); r != "btc_expired" {
+		t.Fatalf("past-locktime BTC reason = %q, want btc_expired", r)
+	}
+	m := &Manager{Store: a.Store, Chain: &stubBackend{feeRate: 2}, Znn: znn.New(node.URL), Network: "regtest"}
+	if _, _, verr := m.VerifyZenon(t.Context(), swPast.ID, htlcID); verr == nil {
+		t.Fatal("VerifyZenon accepted a late Zenon HTLC for an unfunded expired Bitcoin contract")
+	} else if znn.CheckIncomplete(verr) {
+		t.Fatalf("VerifyZenon marked expired-BTC refusal as incomplete/pending: %v", verr)
+	}
+	// Once Funding (or FundingBroadcast) is set, the same expired Bitcoin
+	// contract MUST NOT trigger RejectReason so the participant can still verify/unlock.
+	swPastFunded := mkPart("bb0100000000005b", lockPast, baseZ)
+	swPastFunded.Funding = &FundingOutput{TxID: strings.Repeat("44", 32), Vout: 0, Value: 400_000, Confirmed: true}
+	_ = a.Store.Save(swPastFunded)
+	if _, _, verr := m.VerifyZenon(t.Context(), swPastFunded.ID, htlcID); verr != nil {
+		t.Fatalf("RejectReason wrongly blocked already-funded expired participant swap: %v", verr)
+	}
+	swPastBcast := mkPart("bb0100000000005c", lockPast, baseZ)
+	swPastBcast.FundingBroadcast = &FundingBroadcast{TxID: strings.Repeat("45", 32)}
+	_ = a.Store.Save(swPastBcast)
+	if _, _, verr := m.VerifyZenon(t.Context(), swPastBcast.ID, htlcID); verr != nil {
+		t.Fatalf("RejectReason wrongly blocked already-broadcast expired participant swap: %v", verr)
+	}
+
+	// 5b. Unfunded participant contract whose Bitcoin LockTime is still in the
+	// future but < MinLegRemaining (<2h): RejectReason must also refuse it
+	// cleanly when unfunded, and allow VerifyZenon once funded.
+	htlcExp = now + 4*3600
+	lockNearFuture := now + 1800
+	swNearFuture := mkPart("bb0100000000005d", lockNearFuture, baseZ)
+	if _, _, verr := m.VerifyZenon(t.Context(), swNearFuture.ID, htlcID); verr == nil {
+		t.Fatal("VerifyZenon accepted HTLC for unfunded participant contract with <2h BTC locktime")
+	} else if znn.CheckIncomplete(verr) {
+		t.Fatalf("VerifyZenon marked <2h-BTC refusal as incomplete/pending: %v", verr)
+	}
+	swNearFutureFunded := mkPart("bb0100000000005e", lockNearFuture, baseZ)
+	swNearFutureFunded.Funding = &FundingOutput{TxID: strings.Repeat("46", 32), Vout: 0, Value: 400_000, Confirmed: true}
+	_ = a.Store.Save(swNearFutureFunded)
+	if _, _, verr := m.VerifyZenon(t.Context(), swNearFutureFunded.ID, htlcID); verr != nil {
+		t.Fatalf("RejectReason wrongly blocked already-funded <2h participant swap: %v", verr)
+	}
+
+	// 5c. A dust payment (< agreed amount) sent to the contract must NOT clear
+	// BtcFundingBlockerAt, so the card continues withholding the address and
+	// never invites topping up before the Zenon HTLC is verified.
+	swDust := mkPart("bb0100000000005f", lockOK, baseZ)
+	swDust.Funding = &FundingOutput{TxID: strings.Repeat("47", 32), Vout: 0, Value: 546, Confirmed: true}
+	if r, _ := swDust.BtcFundingBlockerAt(time.Unix(now, 0)); r != "zenon_missing" {
+		t.Fatalf("dust-funded swap cleared funding blocker: got %q, want zenon_missing", r)
+	}
+
+	// 5d. Post-VerifyZenon BtcFundingBlockerAt gate: contract locktime passes
+	// both the initial BtcFundingBlockerAt check and VerifyZenon's RejectReason
+	// check, then crosses under 2h during embedded.token.getByZts (after
+	// RejectReason was computed) so VerifyZenon itself succeeds and the
+	// post-VerifyZenon BtcFundingBlockerAt check in handleBtcFundingCheck is
+	// what catches it.
+	edgeLock := time.Now().Unix() + int64(MinLegRemaining/time.Second) + 2
+	htlcExp = edgeLock + 4*3600
+	zEdge := baseZ
+	zEdge.HtlcID = htlcID
+	zEdge.Verified = true
+	zEdge.ExpirationTime = htlcExp
+	swPostCheck := mkPart("bb01000000000059", edgeLock, zEdge)
+	waitUntilUnix.Store(edgeLock - int64(MinLegRemaining/time.Second) + 1)
+	if _, err := checkReq(swPostCheck.ID, node.URL); err == nil ||
+		!strings.Contains(err.Error(), "minimum needed") ||
+		strings.Contains(err.Error(), "live re-check") {
+		t.Fatalf("post-VerifyZenon blocker check did not catch locktime crossing under 2h: %v", err)
+	}
+	waitUntilUnix.Store(0)
+
+	// 6. Participant with valid locktime and live valid Zenon HTLC -> passes,
+	// unless network mismatches, already funded, or already broadcast without AllowResend.
+	htlcExp = now + 30*3600
+	zGood := baseZ
+	zGood.HtlcID = htlcID
+	zGood.Verified = true
+	zGood.ExpirationTime = htlcExp
+	swGood := mkPart("bb01000000000006", lockOK, zGood)
+	if r, d := swGood.BtcFundingBlockerAt(time.Unix(now, 0)); r != "" {
+		t.Fatalf("valid participant swap blocked: (%q, %q)", r, d)
+	}
+	if _, err := checkReqOpts(swGood.ID, "mainnet", node.URL, false); err == nil || !strings.Contains(err.Error(), "regtest") {
+		t.Fatalf("btcFundingCheck allowed cross-network call: %v", err)
+	}
+	if _, err := checkReq(swGood.ID, node.URL); err != nil {
+		t.Fatalf("btcFundingCheck refused valid participant swap: %v", err)
+	}
+	// Already broadcast without AllowResend -> refused; with AllowResend -> allowed.
+	swGood, err := a.Store.Load(swGood.ID)
+	if err != nil {
+		t.Fatalf("Load swGood: %v", err)
+	}
+	swGood.FundingBroadcast = &FundingBroadcast{TxID: strings.Repeat("99", 32)}
+	if err := a.Store.Save(swGood); err != nil {
+		t.Fatalf("Save swGood FundingBroadcast: %v", err)
+	}
+	if _, err := checkReqOpts(swGood.ID, "regtest", node.URL, false); err == nil || !strings.Contains(err.Error(), "already broadcast") {
+		t.Fatalf("btcFundingCheck allowed duplicate send without AllowResend: %v", err)
+	}
+	if _, err := checkReqOpts(swGood.ID, "regtest", node.URL, true); err != nil {
+		t.Fatalf("btcFundingCheck refused explicit resend: %v", err)
+	}
+	// Already funded -> refused even with AllowResend.
+	swGood, err = a.Store.Load(swGood.ID)
+	if err != nil {
+		t.Fatalf("Load swGood 2: %v", err)
+	}
+	swGood.Funding = &FundingOutput{TxID: strings.Repeat("99", 32), Vout: 0, Value: 400_000}
+	if err := a.Store.Save(swGood); err != nil {
+		t.Fatalf("Save swGood Funding: %v", err)
+	}
+	if _, err := checkReqOpts(swGood.ID, "regtest", node.URL, true); err == nil || !strings.Contains(err.Error(), "already funded") {
+		t.Fatalf("btcFundingCheck allowed funding already-funded swap: %v", err)
+	}
+
+	// 7. Initiator sending BTC with valid locktime (>4h) and NO Zenon HTLC ->
+	// passes without needing a Zenon node; with <4h remaining -> blocked.
+	initKey := mustKey(t)
+	initContract, _ := BuildContract(initKey.PKH, peerKey.PKH, now+48*3600, hash)
+	swInit := &Swap{
+		ID: "bb01000000000007", Network: "regtest", Role: RoleInitiator, Leg: LegSend,
+		State: StateAwaitingFunding, Key: initKey, CounterpartyPKH: peerKey.PKH,
+		SecretHash: hash, AmountSats: 400_000, DestAddr: regtestDest,
+		LockTime: now + 48*3600, Contract: initContract, ContractAddr: "2NinitContract",
+	}
+	_ = a.Store.Save(swInit)
+	if r, d := swInit.BtcFundingBlockerAt(time.Unix(now, 0)); r != "" {
+		t.Fatalf("valid initiator send-leg swap blocked: (%q, %q)", r, d)
+	}
+	if _, err := checkReq(swInit.ID, ""); err != nil {
+		t.Fatalf("btcFundingCheck refused valid initiator send-leg swap: %v", err)
+	}
+	initNearContract, _ := BuildContract(initKey.PKH, peerKey.PKH, now+3*3600, hash)
+	swInitNear := *swInit
+	swInitNear.ID = "bb01000000000008"
+	swInitNear.LockTime = now + 3*3600
+	swInitNear.Contract = initNearContract
+	_ = a.Store.Save(&swInitNear)
+	if r, _ := swInitNear.BtcFundingBlockerAt(time.Unix(now, 0)); r != "btc_near_expiry" {
+		t.Fatalf("initiator <4h locktime reason = %q, want btc_near_expiry", r)
+	}
+	if _, err := checkReq(swInitNear.ID, ""); err == nil {
+		t.Fatal("btcFundingCheck allowed funding initiator contract with <4h locktime")
+	}
+
+	// 8. Create refuses un-fundably short LockHours on LegSend (<=4h initiator, <=2h participant).
+	mCreate := newManager(t, &stubBackend{feeRate: 2})
+	if _, err := mCreate.Create(CreateParams{
+		Role: RoleInitiator, Leg: LegSend, AmountSats: 100_000, DestAddr: regtestDest, LockHours: 4,
+	}); err == nil {
+		t.Fatal("Create allowed initiator LegSend with lockHours=4 (unfundable)")
+	}
+	if _, err := mCreate.Create(CreateParams{
+		Role: RoleParticipant, Leg: LegSend, AmountSats: 100_000, DestAddr: regtestDest,
+		SecretHashHex: hex.EncodeToString(hash), LockHours: 2,
+	}); err == nil {
+		t.Fatal("Create allowed participant LegSend with lockHours=2 (unfundable)")
 	}
 }

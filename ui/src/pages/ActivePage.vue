@@ -1048,7 +1048,7 @@ async function decode() {
                     v-model="form.lockHours"
                     type="number"
                     inputmode="numeric"
-                    min="1"
+                    :min="form.leg === 'send' ? (form.role === 'initiator' ? 5 : 3) : 1"
                     placeholder="auto"
                     class="font-mono tabular-nums"
                   />

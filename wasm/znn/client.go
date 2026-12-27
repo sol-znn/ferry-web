@@ -154,6 +154,10 @@ func (c *Client) call(ctx context.Context, method string, params []any, out any)
 		return fmt.Errorf("zenon rpc %s: bad response: %w", method, err)
 	}
 	if rr.Error != nil {
+		if strings.Contains(strings.ToLower(rr.Error.Message), "data non existent") {
+			return fmt.Errorf("zenon rpc %s: %w (%s, code %d)",
+				method, ErrNoResult, rr.Error.Message, rr.Error.Code)
+		}
 		return fmt.Errorf("zenon rpc %s: %s (code %d)", method, rr.Error.Message, rr.Error.Code)
 	}
 	if out == nil {
@@ -240,6 +244,13 @@ func (h *HtlcInfo) HashLockHex() string {
 		return ""
 	}
 	return hex.EncodeToString(b)
+}
+
+// IsNotFound reports whether a Zenon RPC error means the node authoritatively
+// answered that the requested entry does not exist (as opposed to an HTTP,
+// timeout, or transport failure).
+func IsNotFound(err error) bool {
+	return errors.Is(err, ErrNoResult)
 }
 
 // GetHtlcByID fetches one HTLC entry by its id.
@@ -385,6 +396,10 @@ type VerifyParams struct {
 	// It applies when the Zenon leg is the INITIATOR's, which must outlive the
 	// participant's Bitcoin leg.
 	MinExpiration int64
+	// RejectReason, when non-empty, adds a hard (non-incomplete) refusal
+	// supplied by the swap manager (for example an unfunded participant
+	// Bitcoin contract whose own timelock has already passed or is too close).
+	RejectReason string
 }
 
 // incompleteCheck marks a refusal in which every problem was a check that could
@@ -431,6 +446,9 @@ func (c *Client) Verify(info *HtlcInfo, want VerifyParams) error {
 		problems = append(problems, fmt.Sprintf(
 			"%s, so that part of the HTLC cannot be checked. A skipped check reads exactly like "+
 				"a passed one, so this is a refusal: add it to the swap and verify again", term))
+	}
+	if want.RejectReason != "" {
+		problems = append(problems, want.RejectReason)
 	}
 	if want.ExpectID != "" && !strings.EqualFold(strings.TrimPrefix(info.ID, "0x"),
 		strings.TrimPrefix(want.ExpectID, "0x")) {

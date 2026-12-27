@@ -584,11 +584,15 @@ because it is slow.
 
 Do it on **signet**, where waiting out a 48-hour locktime costs nothing but time.
 Use a short timelock: set the Bitcoin timelock field explicitly rather than
-`auto` — 2 hours is enough to test the mechanism, and `lockHours` accepts
-anything from 1 upward.
+`auto` — 3 hours as participant (or 5 hours as initiator) is the shortest
+fundable timelock, because Ferry blocks funding a contract whose locktime is
+under the minimum safety margin.
 
-1. Create a swap, fund the contract, download the recovery file, and then **have
-   the counterparty do nothing at all.**
+1. Create a swap as **initiator (sending BTC)** (with the counterparty returning
+   their pubkey hash), fund the contract, download the recovery file, and then
+   **have the counterparty do nothing at all.** (If testing as the **participant**
+   sending BTC instead, the counterparty must first lock a verified Zenon HTLC
+   before Ferry lets you fund Bitcoin, and then do nothing.)
 2. Before the locktime, press **Refund**. **Pass:** it is refused, and says the
    timelock has not passed.
 3. Wait out the locktime. Now wait longer: a refund is only relayable once the

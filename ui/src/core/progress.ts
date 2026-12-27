@@ -10,7 +10,14 @@ import type {Swap} from '@/types'
 /** The five moves of a swap, in the words a card can afford to print. */
 export const STAGES = ['Set up', 'Fund', 'Zenon leg', 'Claim', 'Done'] as const
 
-/** Index into STAGES. Mirrors nextStep below, branch for branch. */
+const ZENON_FIRST_STAGES = ['Set up', 'Zenon leg', 'Fund', 'Claim', 'Done'] as const
+
+/** The five stages ordered to match whichever leg initiates this swap. */
+export function stagesFor(sw: Swap): readonly string[] {
+  return sw.btcLegIsInitiators ? STAGES : ZENON_FIRST_STAGES
+}
+
+/** Index into stagesFor(sw). Mirrors nextStep below, branch for branch. */
 export function stage(sw: Swap): number {
   if (!sw.contractAddr) return 0
   // `settled` rather than `!active` — a swap no longer leaves the active list
@@ -19,14 +26,36 @@ export function stage(sw: Swap): number {
   // has yet to collect their ZNN: still claiming, not finished.
   if (sw.state === 'redeemed') return sw.settled ? 4 : 3
   if (sw.state === 'refunded' || (sw.state === 'expired' && sw.archived)) return 4
-  if (!sw.funding) return 1
+  if (!sw.funding) {
+    if (!sw.btcLegIsInitiators) {
+      // Zenon initiated: Zenon leg (index 1) must be locked and verified
+      // BEFORE Bitcoin is funded (index 2).
+      if (sw.leg === 'send') {
+        if (
+          sw.btcFundingBlockerReason === 'zenon_missing' ||
+          sw.btcFundingBlockerReason === 'zenon_unverified' ||
+          sw.btcFundingBlockerReason === 'zenon_expired' ||
+          sw.btcFundingBlockerReason === 'zenon_near_expiry' ||
+          sw.btcFundingBlockerReason === 'zenon_ordering' ||
+          !sw.zenon?.htlcId ||
+          !sw.zenon.verified
+        ) {
+          return 1
+        }
+        return 2
+      }
+      if (!sw.zenon?.htlcId || !sw.zenon.verified) return 1
+      return 2
+    }
+    return 1
+  }
   // Held for a short funding: the contract has money in it, but not the
   // agreed amount, and the redeem is withheld until a single output covers it.
   // That is still the funding step, whatever the card's other facts say.
-  if (sw.redeemHeldForShortFunding) return 1
+  if (sw.redeemHeldForShortFunding) return sw.btcLegIsInitiators ? 1 : 2
   if (sw.refundable) return 3
   if (sw.leg === 'receive') return sw.secretHex ? 3 : 2
-  if (!sw.zenon?.htlcId || !sw.zenon.verified) return 2
+  if (!sw.zenon?.htlcId || !sw.zenon.verified) return sw.btcLegIsInitiators ? 2 : 1
   return 3
 }
 
@@ -53,7 +82,44 @@ export function nextStep(sw: Swap): string {
   }
   if (sw.state === 'refunded') return sw.archived ? 'Refunded' : 'Refunded — archive it'
   if (!sw.funding) {
-    return sw.leg === 'send' ? 'Fund the contract' : 'Waiting for them to fund it'
+    if (sw.leg === 'send') {
+      if (sw.fundingBroadcast) {
+        return 'Payment broadcast — waiting for a Bitcoin node to list it'
+      }
+      if (
+        sw.btcFundingBlockerReason === 'btc_expired' ||
+        sw.btcFundingBlockerReason === 'btc_near_expiry'
+      ) {
+        return 'Bitcoin timelock expired or too close — start a new swap'
+      }
+      if (!sw.btcLegIsInitiators) {
+        if (sw.btcFundingBlockerReason === 'zenon_missing' || !sw.zenon?.htlcId) {
+          return 'Waiting on their Zenon HTLC before funding Bitcoin'
+        }
+        if (sw.btcFundingBlockerReason === 'zenon_unverified' || !sw.zenon?.verified) {
+          return 'Verify their Zenon HTLC before funding Bitcoin'
+        }
+        if (
+          sw.btcFundingBlockerReason === 'zenon_expired' ||
+          sw.btcFundingBlockerReason === 'zenon_near_expiry' ||
+          sw.btcFundingBlockerReason === 'zenon_ordering'
+        ) {
+          return 'Their Zenon HTLC is expired or too close — do not fund Bitcoin'
+        }
+      }
+      return 'Fund the contract'
+    }
+    if (!sw.btcLegIsInitiators) {
+      // Zenon initiated, we receive BTC and send ZNN: our Zenon HTLC goes
+      // first, before the participant will fund Bitcoin.
+      if (!sw.zenon?.htlcId) return 'Create your Zenon HTLC'
+      if (!sw.zenon.verified) {
+        return sw.zenon.verifyPending
+          ? 'Waiting for your Zenon HTLC to verify'
+          : 'Your Zenon HTLC has not passed verification'
+      }
+    }
+    return 'Waiting for them to fund it'
   }
   // The button this would name is withheld, so naming it would send the user
   // looking for something that is not there. What they are waiting for is a
@@ -87,7 +153,28 @@ export function waitingOnThem(sw: Swap): boolean {
   // receiving side is holding the value that unblocks it.
   if (!sw.contractAddr) return sw.leg === 'send'
   if (sw.state === 'redeemed' || sw.state === 'refunded') return false
-  if (!sw.funding) return sw.leg === 'receive'
+  if (!sw.funding) {
+    if (sw.leg === 'receive') {
+      if (!sw.btcLegIsInitiators) {
+        if (!sw.zenon?.htlcId) return false
+        if (!sw.zenon.verified) return Boolean(sw.zenon.verifyPending)
+      }
+      return true
+    }
+    if (sw.fundingBroadcast) return true
+    if (
+      sw.btcFundingBlockerReason === 'btc_expired' ||
+      sw.btcFundingBlockerReason === 'btc_near_expiry'
+    ) {
+      return false
+    }
+    if (!sw.btcLegIsInitiators) {
+      // Waiting on the initiator to create their Zenon HTLC first. Once an id
+      // exists, verifying or acting on a bad/expired HTLC is this user's move.
+      return sw.btcFundingBlockerReason === 'zenon_missing' || !sw.zenon?.htlcId
+    }
+    return false
+  }
   // Kept in step with nextStep: a held short funding is theirs to put right.
   if (sw.redeemHeldForShortFunding) return true
   if (sw.refundable) return false

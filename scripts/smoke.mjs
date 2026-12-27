@@ -838,6 +838,59 @@ ok(
   zenonFirst.fundingCommitted === true && !zenonFirst.fundingCommitBlocker,
   JSON.stringify([zenonFirst.fundingCommitted, zenonFirst.fundingCommitBlocker]),
 )
+
+section('Bitcoin is not funded until the timelock is safe and (for participants) Zenon is verified')
+
+// Participant sending BTC with no Zenon HTLC yet: withheld on the view and
+// refused by btcFundingCheck before opening any wallet.
+const partSender = await call('create', {
+  role: 'participant',
+  leg: 'send',
+  amountSats: 400000,
+  destAddr: DEST,
+  secretHashHex: zenonFirst.secretHashHex,
+  counterpartyPkhHex: zenonFirst.key.pkhHex,
+  settings: SETTINGS,
+})
+ok('a participant send-leg swap is created', !partSender.error, partSender.error)
+ok(
+  'its view withholds Bitcoin funding while Zenon HTLC is missing',
+  partSender.btcFundingBlockerReason === 'zenon_missing' && Boolean(partSender.btcFundingBlocker),
+  JSON.stringify([partSender.btcFundingBlockerReason, partSender.btcFundingBlocker]),
+)
+const blockedBtc = await call('btcFundingCheck', {id: partSender.id, settings: SETTINGS})
+ok(
+  'btcFundingCheck refuses participant funding without a verified Zenon HTLC',
+  /not funding Bitcoin/.test(blockedBtc.error ?? ''),
+  blockedBtc.error,
+)
+// Initiator sending BTC (fresh unfunded swap): goes first with no Zenon HTLC
+// needed, so btcFundingCheck passes and returns the checked swap.
+const initSender = await call('create', {
+  role: 'initiator',
+  leg: 'send',
+  amountSats: 400000,
+  destAddr: DEST,
+  counterpartyPkhHex: zenonFirst.key.pkhHex,
+  settings: SETTINGS,
+})
+ok('an initiator send-leg swap is created', !initSender.error && Boolean(initSender.contractAddr), initSender.error)
+const allowedBtc = await call('btcFundingCheck', {id: initSender.id, settings: SETTINGS})
+ok(
+  'btcFundingCheck allows an unfunded initiator send-leg swap with safe locktime',
+  allowedBtc.ok === true && allowedBtc.swap?.contractAddr === initSender.contractAddr,
+  JSON.stringify(allowedBtc),
+)
+// An already-funded swap (`id`) is refused.
+const alreadyFundedBtc = await call('btcFundingCheck', {id, settings: SETTINGS})
+ok(
+  'btcFundingCheck refuses an already-funded contract',
+  /already funded/.test(alreadyFundedBtc.error ?? ''),
+  JSON.stringify(alreadyFundedBtc),
+)
+// A stray field is refused on btcFundingCheck too.
+const strayBtc = await call('btcFundingCheck', {id: initSender.id, force: true, settings: SETTINGS})
+ok('btcFundingCheck refuses unknown fields', Boolean(strayBtc.error), JSON.stringify(strayBtc))
 section('the Zenon terms a swap was created without can be completed, once')
 
 // The participant above was created with no Zenon address of its own and no

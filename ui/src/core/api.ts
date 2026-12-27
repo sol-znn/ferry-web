@@ -132,6 +132,19 @@ export const api = {
     wasmCall<{ok: true; waits: boolean}>('fundingCheck', {id, settings}),
 
   /**
+   * The sign-time gate immediately before sending BTC to a send-leg contract:
+   * checks contract timelock margin and, when Bitcoin is the participant's leg,
+   * re-reads and re-verifies the initiator's Zenon HTLC live right now so a
+   * stale stored verdict cannot authorize funding an expired or reclaimed HTLC.
+   */
+  btcFundingCheck: (id: string, settings: Settings, opts?: {allowResend?: boolean}) =>
+    wasmCall<{ok: true; swap: Swap}>('btcFundingCheck', {
+      id,
+      ...(opts?.allowResend ? {allowResend: true} : {}),
+      settings,
+    }),
+
+  /**
    * Record what the wallet published, and check it.
    *
    * A create is fed straight back through the ordinary verification path: the

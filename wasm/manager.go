@@ -316,8 +316,22 @@ func (m *Manager) Create(p CreateParams) (*Swap, error) {
 	if hours <= 0 {
 		hours = btcLegHours(sw)
 	}
-	if hours < 1 || hours > maxLockHours {
-		return nil, fmt.Errorf("lockHours must be between 1 and %d", maxLockHours)
+	minHours := 1
+	var minReason string
+	if sw.Leg == LegSend {
+		// Refuse creating a send-leg contract whose locktime would already be
+		// below BtcFundingBlockerAt's minimum fundable margin (>2h participant,
+		// >4h initiator) the moment it is built.
+		if sw.BitcoinLegIsInitiators() {
+			minHours = int((MinLegGap+MinLegRemaining)/time.Hour) + 1
+			minReason = fmt.Sprintf(" (initiator send-leg contracts must exceed %s to remain fundable)", MinLegGap+MinLegRemaining)
+		} else {
+			minHours = int(MinLegRemaining/time.Hour) + 1
+			minReason = fmt.Sprintf(" (participant send-leg contracts must exceed %s to remain fundable)", MinLegRemaining)
+		}
+	}
+	if hours < minHours || hours > maxLockHours {
+		return nil, fmt.Errorf("lockHours must be between %d and %d%s", minHours, maxLockHours, minReason)
 	}
 	sw.LockTime = now.Add(time.Duration(hours) * time.Hour).Unix()
 	if err := validLockTime(sw.LockTime); err != nil {
@@ -1350,6 +1364,31 @@ func (m *Manager) zenonExpectations(ctx context.Context, sw *Swap) znn.VerifyPar
 		want.Now = time.Now().Unix()
 		sw.log("could not read the Zenon frontier momentum (%v); using local time for the expiry check", merr)
 	}
+	// If this side is the participant who has NOT yet funded Bitcoin, refuse
+	// verification once our own Bitcoin contract's locktime has passed or is
+	// within MinLegRemaining: otherwise a late Zenon HTLC expiring in ~2h would
+	// satisfy both MinRemaining and MinExpiration (LockTime+2h) even though the
+	// Bitcoin contract is already expired and unsafe to fund.
+	if sw.Leg == LegSend && !sw.BitcoinLegIsInitiators() &&
+		sw.Funding == nil && sw.FundingBroadcast == nil &&
+		len(sw.Contract) > 0 && sw.LockTime > 0 {
+		now := want.Now
+		if local := time.Now().Unix(); local > now {
+			now = local
+		}
+		if now >= sw.LockTime {
+			want.RejectReason = fmt.Sprintf("this swap's unfunded Bitcoin contract already passed "+
+				"its timelock (%s) -- do not fund it; start a new swap instead",
+				time.Unix(sw.LockTime, 0).UTC().Format(time.RFC3339))
+		} else if rem := time.Duration(sw.LockTime-now) * time.Second; rem < MinLegRemaining {
+			want.RejectReason = fmt.Sprintf("this swap's unfunded Bitcoin contract expires in %s "+
+				"(at %s), under the %s minimum needed to fund and complete the swap safely -- "+
+				"start a new swap instead",
+				rem.Truncate(time.Minute),
+				time.Unix(sw.LockTime, 0).UTC().Format(time.RFC3339),
+				MinLegRemaining)
+		}
+	}
 	// The agreed amount is the decimal string the user typed and the node reports
 	// base units. Convert with the decimals of the token that was AGREED, not the
 	// one the entry names -- that is the counterparty's choice, and can be a token
@@ -1482,6 +1521,12 @@ func (m *Manager) VerifyZenon(ctx context.Context, id, htlcID string) (*Swap, *z
 	}
 	info, err := client.GetHtlcByID(ctx, htlcID)
 	if err != nil {
+		// Only classify a missing entry with WhatHappenedTo when the node
+		// authoritatively answered that the entry does not exist; HTTP 503/429
+		// or transport failures must not be reported as "no longer in the contract".
+		if !znn.IsNotFound(err) {
+			return nil, nil, err
+		}
 		// "data non existent" is two opposite pieces of news wearing one error.
 		// The contract deletes an entry when it is unlocked or reclaimed, so a
 		// missing id means either that it was never there, or that the swap
@@ -1629,10 +1674,13 @@ func (m *Manager) FindZenonHtlc(ctx context.Context, id string) (*Swap, *znn.Htl
 	for _, c := range candidates {
 		info, gerr := client.GetHtlcByID(ctx, c.ID)
 		if gerr != nil {
-			// Gone from the contract: unlocked, reclaimed, or never confirmed.
-			// It is not the entry to adopt, and saying so by id is what lets a
-			// user tell "already settled" from "wrong hash".
-			rejected = append(rejected, fmt.Sprintf("%s is no longer in the contract", c.ID))
+			// Distinguish an authoritative "not found" (unlocked, reclaimed,
+			// or never confirmed) from a transient node/HTTP error.
+			if znn.IsNotFound(gerr) {
+				rejected = append(rejected, fmt.Sprintf("%s is no longer in the contract", c.ID))
+			} else {
+				rejected = append(rejected, fmt.Sprintf("%s could not be read from the node: %v", c.ID, gerr))
+			}
 			continue
 		}
 		w := want
