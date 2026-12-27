@@ -286,6 +286,11 @@ async function join(code?: string, attachTo?: string) {
     leave()
     const r = await api.sessionNew(code)
     room.value = r
+    // Keep agreedTrade if rejoining the same room (e.g. after a brief drop),
+    // and clear it when opening a different room.
+    if (agreedTrade.value && agreedTrade.value.roomId !== r.roomId) {
+      agreedTrade.value = null
+    }
     swapId.value = attachTo ?? ''
     lines.value = []
     peers.value = []
@@ -373,7 +378,6 @@ function leave() {
   ourRole.value = ''
   pendingOffer.value = ''
   pendingOfferRoomId.value = ''
-  agreedTrade.value = null
   peerAddresses.value = null
   relays.value = []
   peers.value = []

@@ -1027,7 +1027,7 @@ func TestWithdrawNormalisesLegacyStoredAmounts(t *testing.T) {
 	if err := store.SaveIdentity(id); err != nil {
 		t.Fatalf("SaveIdentity: %v", err)
 	}
-	for i, legacyAmt := range []string{".5", "10.", "+10"} {
+	for i, legacyAmt := range []string{".5", "10.", "+10", "0.00", "10 ZNN"} {
 		post := samplePost(fmt.Sprintf("dead000%d", i))
 		post.ZenonAmt = legacyAmt
 		mine := &MyPost{Post: post, PublishedAt: time.Now().Add(-time.Minute).UTC()}

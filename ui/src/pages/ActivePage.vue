@@ -91,17 +91,7 @@ function applyPendingTrade(trade: PendingTrade) {
   decodedFrom.value = ''
   prefilled.value = false
   offerBlob.value = ''
-  form.value.leg = trade.leg
-  form.value.role = trade.role
-  // Through the tab as well, so the panel showing agrees with the side it just
-  // filled in — the same reason applyOffer sets both.
-  tab.value = trade.role === 'participant' ? 'join' : 'start'
-  form.value.amountSats = String(trade.amountSats)
-  form.value.zenonAmount = trade.zenonAmount
-  form.value.zenonToken = trade.zenonToken
-  form.value.lockHours = trade.lockHours ? String(trade.lockHours) : ''
-  form.value.zenonPeerAddress = trade.zenonPeerAddress || session.peerAddresses.value?.znn || ''
-  if (!isZnnToken(trade.zenonToken)) showAdvanced.value = true
+  fillBoardTerms(trade)
   // Persist in session module state (survives route navigation) if not already
   // recorded by useBoard.
   if (session.agreedTrade.value?.trade.postId !== trade.postId) {
@@ -141,6 +131,21 @@ const sessionOfferRoomId = ref('')
 /** Explicit opt-in when the user wants to attach an unrelated/manual swap to
  *  an already-open session (including replacing another swap attached to it). */
 const attachToSession = ref(false)
+
+/** Put the terms agreed on the board into the form. */
+function fillBoardTerms(trade: PendingTrade) {
+  form.value.leg = trade.leg
+  form.value.role = trade.role
+  // Through the tab as well, so the panel showing agrees with the side it just
+  // filled in — the same reason applyOffer sets both.
+  tab.value = trade.role === 'participant' ? 'join' : 'start'
+  form.value.amountSats = String(trade.amountSats)
+  form.value.zenonAmount = trade.zenonAmount
+  form.value.zenonToken = trade.zenonToken
+  form.value.lockHours = trade.lockHours ? String(trade.lockHours) : ''
+  form.value.zenonPeerAddress = trade.zenonPeerAddress || session.peerAddresses.value?.znn || ''
+  if (!isZnnToken(trade.zenonToken)) showAdvanced.value = true
+}
 
 /** Explicitly abandon the agreed board trade without leaving the session. */
 function abandonBoardTrade() {
@@ -330,6 +335,12 @@ onMounted(async () => {
   // is declared.
   const trade = session.pendingTrade.value
   if (trade) applyPendingTrade(trade)
+  else if (fromBoard.value) {
+    // Returning from another page (/board, /docs): restore the agreed board
+    // terms into the form without reopening the terms dialog.
+    fillBoardTerms(fromBoard.value)
+    fillOwnAddresses()
+  }
   // An offer may already have arrived on the active session before this page
   // mounted (for example while the user was still on /board).
   const existingOffer = session.pendingOffer.value
@@ -503,6 +514,12 @@ watch(
   },
 )
 
+// A fresh decoded offer must never inherit an attach opt-in ticked for an
+// earlier form or offer.
+watch(decoded, () => {
+  attachToSession.value = false
+})
+
 /**
  * The gate, on the way IN to the form rather than on the way out.
  *
@@ -572,7 +589,14 @@ async function create() {
     // Attach to the open session ONLY when the session is unattached and this
     // form came from that session (board trade or session offer), or when the
     // user explicitly opted in via attachToSession.
-    if (willAttachSession.value) {
+    const attaching = willAttachSession.value
+    const usedSessionTrade =
+      attaching ||
+      !session.active.value ||
+      (Boolean(decoded.value) &&
+        Boolean(sessionOfferRaw.value) &&
+        decodedFrom.value === sessionOfferRaw.value)
+    if (attaching) {
       session.attach(created.id, created.role)
       // The offer is the exception, sent here because it is not a hand-off: it
       // does not update the counterparty's swap, it is what brings one into
@@ -594,17 +618,25 @@ async function create() {
       }
     }
     // The swap it made is now the thing worth looking at, so the form that made
-    // it gets out of the way. Clear session.pendingOffer and agreedTrade so
-    // revisiting this page never reopens the terms dialog for a used offer.
+    // it gets out of the way. Only clear session.agreedTrade / pendingOffer when
+    // this swap actually consumed the session's trade — creating an unrelated
+    // swap (e.g. a third party's pasted offer) must not strip the board-drift
+    // protection or pending offer belonging to an open session with someone else.
     newOpen.value = false
     prefilled.value = false
-    session.clearAgreedTrade()
-    session.clearPendingOffer()
+    if (usedSessionTrade) {
+      session.clearAgreedTrade()
+      session.clearPendingOffer()
+      sessionOfferRaw.value = ''
+      sessionOfferRoomId.value = ''
+    } else if (fromBoard.value) {
+      fillBoardTerms(fromBoard.value)
+      form.value.secretHashHex = ''
+      form.value.counterpartyPkhHex = ''
+    }
     boardDiffConfirmed.value = false
     attachToSession.value = false
-    sessionOfferRaw.value = ''
-    sessionOfferRoomId.value = ''
-    offerBlob.value = ''
+    offerBlob.value = session.pendingOffer.value
     decoded.value = null
     decodedFrom.value = ''
   } catch (e) {
@@ -682,15 +714,7 @@ function discardOffer() {
   // values sitting under the "From the board" banner (keeping any peer Zenon
   // address that arrived over the session when the post did not name one).
   if (fromBoard.value) {
-    const b = fromBoard.value
-    form.value.leg = b.leg
-    form.value.role = b.role
-    tab.value = b.role === 'participant' ? 'join' : 'start'
-    form.value.amountSats = String(b.amountSats)
-    form.value.zenonAmount = b.zenonAmount
-    form.value.zenonToken = b.zenonToken
-    form.value.lockHours = b.lockHours ? String(b.lockHours) : ''
-    form.value.zenonPeerAddress = b.zenonPeerAddress || session.peerAddresses.value?.znn || ''
+    fillBoardTerms(fromBoard.value)
     form.value.secretHashHex = ''
     form.value.counterpartyPkhHex = ''
   }
@@ -953,7 +977,7 @@ async function decode() {
               <Button v-if="prefilled" variant="ghost" size="sm" @click="discardOffer">
                 Drop their offer and restore board terms
               </Button>
-              <Button variant="ghost" size="sm" @click="abandonBoardTrade">
+              <Button v-if="!prefilled" variant="ghost" size="sm" @click="abandonBoardTrade">
                 Abandon board trade
               </Button>
             </div>
