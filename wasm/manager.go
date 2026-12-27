@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"strings"
 	"time"
@@ -720,14 +721,14 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*Swap, error) {
 				}
 			} else {
 				feeRate, ferr := backend.FeeRate(ctx, 6)
-				if ferr != nil {
+				if ferr != nil || !(feeRate > 0) || math.IsNaN(feeRate) || math.IsInf(feeRate, 0) {
 					feeRate = fallbackFeeRate
-				} else if rerr := checkServerFeeRate(feeRate); rerr != nil {
-					const cappedNote = "server fee estimate exceeded automatic cap; pre-signing refund at fallback rate instead"
+				} else if feeRate > maxServerFeeRate {
+					const cappedNote = "server fee estimate exceeded automatic ceiling; clamped pre-signed refund fee rate"
 					if !loggedOnce(sw, cappedNote) {
 						sw.log("%s", cappedNote)
 					}
-					feeRate = fallbackFeeRate
+					feeRate = maxServerFeeRate
 				}
 				if exceedsAutoFeeShare(feeFor(feeRate, vsize), sw.Funding.Value) {
 					capped := capFeeRateForShare(sw.Funding.Value, vsize)
@@ -1634,6 +1635,8 @@ func (m *Manager) VerifyZenon(ctx context.Context, id, htlcID string) (*Swap, *z
 					sw.Secret = secret
 					sw.Zenon.HtlcID = htlcID
 					sw.Zenon.CreatePendingAt = nil
+					sw.Zenon.CreatePendingUnsettled = false
+					sw.Zenon.CreatePendingHash = ""
 					sw.Zenon.UnlockSeen = true
 					sw.log("Zenon HTLC %s is gone from the contract because it was unlocked; the "+
 						"preimage was read out of that transaction and checked against this "+
@@ -1674,6 +1677,8 @@ func (m *Manager) VerifyZenon(ctx context.Context, id, htlcID string) (*Swap, *z
 	// re-verification of a rejected HTLC pass.
 	sw.Zenon.HtlcID = htlcID
 	sw.Zenon.CreatePendingAt = nil
+	sw.Zenon.CreatePendingUnsettled = false
+	sw.Zenon.CreatePendingHash = ""
 	sw.Zenon.ObservedToken = info.TokenStandard
 	sw.Zenon.ObservedHashLocked = info.HashLocked
 	sw.Zenon.ExpirationTime = info.ExpirationTime

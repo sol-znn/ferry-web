@@ -188,6 +188,15 @@ func checkEventBounds(ev *NostrEvent, kindName string, maxContent int) error {
 	if ev == nil {
 		return fmt.Errorf("missing %s event", kindName)
 	}
+	if len(ev.ID) > 64 {
+		return fmt.Errorf("%s event id is %d characters and the limit is 64", kindName, len(ev.ID))
+	}
+	if len(ev.PubKey) > 64 {
+		return fmt.Errorf("%s event pubkey is %d characters and the limit is 64", kindName, len(ev.PubKey))
+	}
+	if len(ev.Sig) > 128 {
+		return fmt.Errorf("%s event signature is %d characters and the limit is 128", kindName, len(ev.Sig))
+	}
 	if len(ev.Content) > maxContent {
 		return fmt.Errorf("%s payload is %d bytes and the limit is %d",
 			kindName, len(ev.Content), maxContent)
@@ -324,8 +333,16 @@ func (p BoardPost) validate() error {
 				len(pr.Sig), maxProofSigLen)
 		}
 	}
-	if p.LockHours < 0 || p.LockHours > maxLockHours {
-		return fmt.Errorf("a lock of more than %d hours exceeds what counterparties will accept", maxLockHours)
+	// Open posts must fit within maxLockHours so counterparties' AuditContract
+	// will accept the advertised lock. Void/done replacements allow up to the
+	// historical 720h ceiling so pre-upgrade posts with longer locks can still
+	// be withdrawn cleanly.
+	maxLock := maxLockHours
+	if p.Status == StatusVoid || p.Status == StatusDone {
+		maxLock = 720
+	}
+	if p.LockHours < 0 || p.LockHours > maxLock {
+		return fmt.Errorf("a lock of more than %d hours exceeds what counterparties will accept", maxLock)
 	}
 	// Bounded so one post cannot be used to push a megabyte through every relay
 	// on the list. Generous enough for a real note and nothing like enough for

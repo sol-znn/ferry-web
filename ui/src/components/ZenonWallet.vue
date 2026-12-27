@@ -60,6 +60,7 @@ const {
   sending: walletSending,
   epoch: walletEpoch,
   isCreateUncertain,
+  uncertainEntry,
   uncertainSince,
   markCreateUncertain,
   clearCreateUncertain,
@@ -78,10 +79,14 @@ const notice = ref('')
 const preparing = ref(false)
 const checking = ref(false)
 const searchingChain = ref(false)
+const signingInFlight = ref(false)
 
-/** Minimum wait (60s) before an empty chain search can clear an uncertain create
- *  when falling back outside Go's own zenonCheckPending gate. */
+/** Minimum wait (60s) after a settled uncertain create before an empty chain
+ *  search can clear the guard when falling back outside Go's zenonCheckPending. */
 const MIN_EMPTY_SEARCH_WAIT_MS = 60_000
+/** Minimum wait (11m: 10m wallet send timeout + 60s confirmation margin) while
+ *  the Syrius approval window may still be open after a reload or timeout. */
+const MIN_UNSETTLED_WAIT_MS = 11 * 60 * 1000
 
 /** True while a prior `htlc.Create` send is in flight or ended with an unknown
  *  outcome (persisted both on the swap record and in localStorage). Requires
@@ -92,7 +97,12 @@ const createUncertain = computed(
     props.action === 'create' &&
     (isCreateUncertain(props.swap.id) ||
       Boolean(props.swap.zenon?.createPendingAt) ||
+      Boolean(props.swap.zenon?.createPendingHash) ||
       hasPendingLateCreate(props.swap.id)),
+)
+
+const pendingCreateHash = computed(
+  () => props.swap.zenon?.createPendingHash || uncertainEntry(props.swap.id)?.hash || '',
 )
 
 // Once the HTLC id is known on the swap (found on chain, pasted, or delivered
@@ -161,6 +171,7 @@ const busy = computed(
     preparing.value ||
     checking.value ||
     searchingChain.value ||
+    signingInFlight.value ||
     walletSending.value ||
     Boolean(props.disabled),
 )
@@ -254,9 +265,15 @@ async function searchChainForCreate() {
         return
       }
       if (!r.cleared) {
-        error.value =
-          `No HTLC seen yet, and a freshly published block can take a couple of momentums to ` +
-          `appear. Wait ${r.waitSeconds ?? 60}s and search again before trying a new create.`
+        if (r.error) {
+          error.value = r.error
+          return
+        }
+        error.value = r.unsettled
+          ? `The earlier Syrius approval window may still be open. Close or decline it in Syrius, ` +
+            `then wait ${r.waitSeconds ?? 660}s and search again before trying a new create.`
+          : `No HTLC seen yet, and a freshly published block can take a couple of momentums to ` +
+            `appear. Wait ${r.waitSeconds ?? 60}s and search again before trying a new create.`
         return
       }
       clearCreateUncertain(props.swap.id)
@@ -277,14 +294,26 @@ async function searchChainForCreate() {
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
+    const entry = uncertainEntry(props.swap.id)
+    const knownHash = props.swap.zenon?.createPendingHash || entry?.hash || ''
+    if (knownHash) {
+      error.value =
+        `Syrius already reported published block ${knownHash}. Inspect it on a Zenon explorer ` +
+        `or in Syrius history — do not create a second HTLC on an empty chain search.`
+      return
+    }
     const since = uncertainSince(props.swap.id)
+    const unsettled = Boolean(props.swap.zenon?.createPendingUnsettled || entry?.unsettled)
     if (msg.startsWith('nothing in the last ') && since > 0) {
+      const minWait = unsettled ? MIN_UNSETTLED_WAIT_MS : MIN_EMPTY_SEARCH_WAIT_MS
       const elapsed = Date.now() - since
-      if (elapsed < MIN_EMPTY_SEARCH_WAIT_MS) {
-        const waitSecs = Math.ceil((MIN_EMPTY_SEARCH_WAIT_MS - elapsed) / 1000)
-        error.value =
-          `No HTLC seen yet, and a freshly published block can take a couple of momentums to ` +
-          `appear. Wait ${waitSecs}s and search again before trying a new create.`
+      if (elapsed < minWait) {
+        const waitSecs = Math.ceil((minWait - elapsed) / 1000)
+        error.value = unsettled
+          ? `The earlier Syrius approval window may still be open. Close or decline it in Syrius, ` +
+            `then wait ${waitSecs}s and search again before trying a new create.`
+          : `No HTLC seen yet, and a freshly published block can take a couple of momentums to ` +
+            `appear. Wait ${waitSecs}s and search again before trying a new create.`
         return
       }
       clearCreateUncertain(props.swap.id)
@@ -326,7 +355,15 @@ async function retry() {
 
 async function sign() {
   const current = plan.value
-  if (!current) return
+  if (!current || signingInFlight.value || walletSending.value) return
+  if (props.action === 'create' && createUncertain.value) {
+    plan.value = null
+    error.value =
+      'A Zenon HTLC create for this swap is already in flight or has an unknown outcome. ' +
+      'Search the chain first rather than sending a second create.'
+    return
+  }
+  signingInFlight.value = true
   error.value = ''
   notice.value = ''
   const swapId = props.swap.id
@@ -368,18 +405,26 @@ async function sign() {
       }
     }
 
-    // Persist the pending-create marker BEFORE handing the block to Syrius so
-    // even a page reload while the approval window is open cannot let Auto Mode
-    // or a user double-lock ZNN. Cleared below if Syrius proves nothing was sent.
+    // Atomically claim the pending-create marker BEFORE handing the block to
+    // Syrius so a second tab, a double-click, a page reload mid-send, or Auto
+    // Mode cannot double-lock ZNN. If the engine refuses (already pending,
+    // HtlcID already set, or storage failure), abort before touching Syrius.
     if (action === 'create') {
-      markCreateUncertain(swapId)
       if (typeof api.zenonCreatePending === 'function') {
         try {
           await api.zenonCreatePending(swapId)
-        } catch {
-          // localStorage marker is already set; proceed.
+        } catch (claimErr) {
+          plan.value = null
+          throw claimErr
         }
+      } else if (isCreateUncertain(swapId)) {
+        plan.value = null
+        throw new Error(
+          'A Zenon HTLC create for this swap is already in flight or has an unknown outcome. ' +
+            'Search the chain first rather than sending a second create.',
+        )
       }
+      markCreateUncertain(swapId, {unsettled: true})
     }
 
     let sent: Awaited<ReturnType<typeof walletSend>>
@@ -392,7 +437,7 @@ async function sign() {
         clearCreateUncertain(swapId)
         if (typeof api.zenonCreatePending === 'function') {
           try {
-            await api.zenonCreatePending(swapId, true)
+            await api.zenonCreatePending(swapId, {clearDefiniteNotSent: true})
           } catch {
             // ignore cleanup failure
           }
@@ -415,7 +460,18 @@ async function sign() {
     } catch (recordErr) {
       const why = recordErr instanceof Error ? recordErr.message : String(recordErr)
       if (action === 'create') {
-        markCreateUncertain(swapId)
+        markCreateUncertain(swapId, {unsettled: false, hash: sent.hash})
+        if (typeof api.zenonCreatePending === 'function') {
+          try {
+            await api.zenonCreatePending(swapId, {
+              settle: true,
+              unsettled: false,
+              hash: sent.hash,
+            })
+          } catch {
+            // handleWalletSent already saved mismatch state when reachable
+          }
+        }
         autoMode.halt(swapId, why)
       }
       const suffix = why.includes(sent.hash) ? '' : ` (published tx hash: ${sent.hash})`
@@ -441,8 +497,19 @@ async function sign() {
       // Never leave the prepared plan on screen after an uncertain send — doing
       // so would offer "Try signing again" and risk locking a second HTLC.
       plan.value = null
+      const stillUnsettled = Boolean(err.late)
       if (action === 'create') {
-        markCreateUncertain(swapId)
+        // Re-stamp CreatePendingAt NOW (when the uncertain outcome settled) so
+        // time spent reading/unlocking/mining plasma in Syrius does not consume
+        // the post-settlement confirmation wait.
+        markCreateUncertain(swapId, {unsettled: stillUnsettled})
+        if (typeof api.zenonCreatePending === 'function') {
+          try {
+            await api.zenonCreatePending(swapId, {settle: true, unsettled: stillUnsettled})
+          } catch {
+            // localStorage marker is already re-stamped
+          }
+        }
         autoMode.halt(swapId, err.message)
       }
       // Keep listening on the original wallet promise: if the user approves the
@@ -452,7 +519,21 @@ async function sign() {
         if (action === 'create') setPendingLateCreate(swapId, true)
         void err.late
           .then(async (lateSent) => {
-            if (!lateSent?.hash) return
+            if (!lateSent?.hash) {
+              // The still-open Syrius window closed or rejected after the
+              // timeout: mark settled and start the 60s confirmation wait now.
+              if (action === 'create') {
+                markCreateUncertain(swapId, {unsettled: false})
+                if (typeof api.zenonCreatePending === 'function') {
+                  try {
+                    await api.zenonCreatePending(swapId, {settle: true, unsettled: false})
+                  } catch {
+                    // ignore
+                  }
+                }
+              }
+              return
+            }
             try {
               const lateRes = await api.walletSent(
                 swapId,
@@ -472,7 +553,18 @@ async function sign() {
             } catch (lateErr) {
               const why = lateErr instanceof Error ? lateErr.message : String(lateErr)
               if (action === 'create') {
-                markCreateUncertain(swapId)
+                markCreateUncertain(swapId, {unsettled: false, hash: lateSent.hash})
+                if (typeof api.zenonCreatePending === 'function') {
+                  try {
+                    await api.zenonCreatePending(swapId, {
+                      settle: true,
+                      unsettled: false,
+                      hash: lateSent.hash,
+                    })
+                  } catch {
+                    // ignore
+                  }
+                }
                 autoMode.halt(swapId, why)
               }
               if (props.swap.id === swapId) {
@@ -489,6 +581,8 @@ async function sign() {
       }
     }
     error.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    signingInFlight.value = false
   }
 }
 
@@ -661,10 +755,19 @@ watch(
         </div>
       </details>
       <div class="flex flex-wrap gap-2">
-        <Button size="sm" :disabled="walletSending" @click="sign">
-          {{ walletSending ? 'Waiting for the wallet…' : 'Sign and publish in Syrius' }}
+        <Button size="sm" :disabled="busy || signingInFlight || createUncertain" @click="sign">
+          {{
+            walletSending || signingInFlight
+              ? 'Waiting for the wallet…'
+              : 'Sign and publish in Syrius'
+          }}
         </Button>
-        <Button variant="ghost" size="sm" :disabled="walletSending" @click="plan = null">
+        <Button
+          variant="ghost"
+          size="sm"
+          :disabled="walletSending || signingInFlight"
+          @click="plan = null"
+        >
           Cancel
         </Button>
       </div>
@@ -681,13 +784,22 @@ watch(
          again" on its own leaves the user wondering whether it is about to
          re-sign something that already went through. -->
     <div
-      v-if="createUncertain && !walletSending"
+      v-if="createUncertain && !signingInFlight && !walletSending"
       class="grid gap-2 rounded-md border border-warning/50 bg-warning/10 p-2.5 text-xs"
     >
       <p class="font-semibold text-warning">
-        Outcome unknown — do not sign a second HTLC create yet
+        {{
+          pendingCreateHash
+            ? 'Previous create was published — do not sign a second HTLC create'
+            : 'Outcome unknown — do not sign a second HTLC create yet'
+        }}
       </p>
-      <p class="text-muted-foreground">
+      <p v-if="pendingCreateHash" class="break-all text-muted-foreground">
+        Syrius reported published block <span class="font-mono">{{ pendingCreateHash }}</span
+        >, which could not be attached to this swap automatically. Check that transaction in Syrius
+        history or a Zenon explorer before taking any further action.
+      </p>
+      <p v-else class="text-muted-foreground">
         Syrius did not confirm whether the previous create block was published. Signing again before
         checking the chain can lock a second lot of ZNN under the same hashlock. Search the chain
         first (or paste the HTLC id from Syrius history below).

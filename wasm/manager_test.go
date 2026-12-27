@@ -2388,4 +2388,37 @@ func TestServerFeeRateCeilingAndFeeShareCap(t *testing.T) {
 	if !foundAddrErr {
 		t.Fatalf("bad DestAddr error was not logged verbatim: %+v", gotBad.Events)
 	}
+
+	// Smooth clamping above 500 sat/vB: 500 and 501 sat/vB on a large output
+	// must produce the exact same ceiling-clamped pre-signed refund (no cliff
+	// dropping to 2 sat/vB at 501).
+	fhBig, ftBig := fundingTxPaying(t, pk1, 4_000_000)
+	runBig := func(rate float64) *SpendResult {
+		b := &stubBackend{
+			feeRate: rate,
+			utxos:   []chain.UTXO{{TxID: ftBig, Value: 4_000_000, Status: chain.Status{Confirmed: true, BlockHeight: 100}}},
+			rawTx:   map[string]string{ftBig: fhBig},
+		}
+		m := newManager(t, b)
+		sw := &Swap{
+			ID: "bb00000000000007", Network: "regtest", Role: RoleInitiator, Leg: LegSend,
+			State: StateAwaitingFunding, Key: refundKey, CounterpartyPKH: redeemKey.PKH,
+			SecretHash: hash, AmountSats: 4_000_000, Contract: c1,
+			ContractAddr: a1.String(), DestAddr: regtestDest, LockTime: lockFuture,
+		}
+		_ = m.Store.Save(sw)
+		got, err := m.Refresh(t.Context(), sw.ID)
+		if err != nil {
+			t.Fatalf("Refresh(rate=%g): %v", rate, err)
+		}
+		if got.RefundTx == nil {
+			t.Fatalf("Refresh(rate=%g) produced nil RefundTx", rate)
+		}
+		return got.RefundTx
+	}
+	r500 := runBig(500)
+	r501 := runBig(501)
+	if r500.Fee != r501.Fee {
+		t.Fatalf("pre-signed refund cliff between 500 (%d sat) and 501 (%d sat)", r500.Fee, r501.Fee)
+	}
 }

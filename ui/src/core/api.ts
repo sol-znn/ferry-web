@@ -102,21 +102,37 @@ export const api = {
   findZenon: (id: string, settings: Settings) =>
     wasmCall<{swap: Swap; error?: string}>('zenonFind', {id, settings}),
 
-  /** Persist (or clear on definite pre-send decline) that an htlc.Create was
-   *  handed to Syrius and its outcome is not yet confirmed. */
-  zenonCreatePending: (id: string, clearDefiniteNotSent = false) =>
-    wasmCall<{swap: Swap}>('zenonCreatePending', {
-      id,
-      ...(clearDefiniteNotSent ? {clearDefiniteNotSent: true} : {}),
-    }),
+  /** Claim, update on settlement, or clear (only on definite pre-send decline)
+   *  that an htlc.Create was handed to Syrius and its outcome is not yet
+   *  confirmed. A default claim refuses if another create is already pending or
+   *  HtlcID is already set. */
+  zenonCreatePending: (
+    id: string,
+    opts?:
+      | boolean
+      | {clearDefiniteNotSent?: boolean; settle?: boolean; unsettled?: boolean; hash?: string},
+  ) => {
+    const body =
+      typeof opts === 'boolean'
+        ? opts
+          ? {id, clearDefiniteNotSent: true}
+          : {id}
+        : {id, ...(opts ?? {})}
+    return wasmCall<{swap: Swap}>('zenonCreatePending', body)
+  },
 
   /** Query the Zenon chain after an uncertain create; clears CreatePendingAt
-   *  only when zero matching HTLCs exist and the confirmation wait has passed. */
+   *  only when zero matching HTLCs exist, no published hash was reported, the
+   *  post-settlement wait has passed, and the node's frontier momentum is current. */
   zenonCheckPending: (id: string, settings: Settings) =>
-    wasmCall<{swap: Swap; found: boolean; cleared: boolean; waitSeconds?: number; error?: string}>(
-      'zenonCheckPending',
-      {id, settings},
-    ),
+    wasmCall<{
+      swap: Swap
+      found: boolean
+      cleared: boolean
+      waitSeconds?: number
+      unsettled?: boolean
+      error?: string
+    }>('zenonCheckPending', {id, settings}),
 
   /**
    * Build the account block that performs one Zenon HTLC action, for a browser

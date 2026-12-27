@@ -58,14 +58,31 @@ const error = ref('')
  */
 const UNCERTAIN_STORAGE_KEY = isDev ? 'ferry.dev.zenon.uncertain' : 'ferry.zenon.uncertain'
 
-function readUncertain(): Record<string, number> {
+export interface UncertainCreateEntry {
+  at: number
+  unsettled?: boolean
+  hash?: string
+}
+
+function readUncertain(): Record<string, UncertainCreateEntry> {
   try {
     const raw = localStorage.getItem(UNCERTAIN_STORAGE_KEY)
     const v: unknown = JSON.parse(raw || '{}')
     if (!v || typeof v !== 'object') return {}
-    const out: Record<string, number> = {}
-    for (const [k, ts] of Object.entries(v as Record<string, unknown>)) {
-      if (typeof ts === 'number' && Number.isFinite(ts) && ts > 0) out[k] = ts
+    const out: Record<string, UncertainCreateEntry> = {}
+    for (const [k, entry] of Object.entries(v as Record<string, unknown>)) {
+      if (typeof entry === 'number' && Number.isFinite(entry) && entry > 0) {
+        out[k] = {at: entry}
+      } else if (entry && typeof entry === 'object') {
+        const rec = entry as Record<string, unknown>
+        if (typeof rec.at === 'number' && Number.isFinite(rec.at) && rec.at > 0) {
+          out[k] = {
+            at: rec.at,
+            ...(rec.unsettled === true ? {unsettled: true} : {}),
+            ...(typeof rec.hash === 'string' && rec.hash ? {hash: rec.hash} : {}),
+          }
+        }
+      }
     }
     return out
   } catch {
@@ -73,7 +90,7 @@ function readUncertain(): Record<string, number> {
   }
 }
 
-function saveUncertain(map: Record<string, number>) {
+function saveUncertain(map: Record<string, UncertainCreateEntry>) {
   try {
     localStorage.setItem(UNCERTAIN_STORAGE_KEY, JSON.stringify(map))
   } catch {
@@ -81,7 +98,17 @@ function saveUncertain(map: Record<string, number>) {
   }
 }
 
-const uncertainCreates = ref<Record<string, number>>(readUncertain())
+const uncertainCreates = ref<Record<string, UncertainCreateEntry>>(readUncertain())
+
+// Sync across browser tabs so a create started in another tab blocks signing
+// here immediately even if this tab already had a prepared plan on screen.
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('storage', (e) => {
+    if (e.key === UNCERTAIN_STORAGE_KEY) {
+      uncertainCreates.value = readUncertain()
+    }
+  })
+}
 
 /** Swaps whose timed-out Syrius `sendAccountBlock` promise is still unsettled
  *  in this tab (the approval window may still be open). While true, no empty
@@ -92,12 +119,22 @@ function isCreateUncertain(swapId: string): boolean {
   return Boolean(uncertainCreates.value[swapId])
 }
 
-function uncertainSince(swapId: string): number {
-  return uncertainCreates.value[swapId] ?? 0
+function uncertainEntry(swapId: string): UncertainCreateEntry | null {
+  return uncertainCreates.value[swapId] ?? null
 }
 
-function markCreateUncertain(swapId: string) {
-  const next = {...uncertainCreates.value, [swapId]: Date.now()}
+function uncertainSince(swapId: string): number {
+  return uncertainCreates.value[swapId]?.at ?? 0
+}
+
+function markCreateUncertain(swapId: string, opts?: {unsettled?: boolean; hash?: string}) {
+  const prev = uncertainCreates.value[swapId]
+  const entry: UncertainCreateEntry = {
+    at: Date.now(),
+    ...(opts?.unsettled ? {unsettled: true} : {}),
+    ...(opts?.hash || prev?.hash ? {hash: opts?.hash || prev?.hash} : {}),
+  }
+  const next = {...uncertainCreates.value, [swapId]: entry}
   uncertainCreates.value = next
   saveUncertain(next)
 }
@@ -318,6 +355,7 @@ export function useZenonWallet() {
     error: readonly(error),
     epoch: readonly(epoch),
     isCreateUncertain,
+    uncertainEntry,
     uncertainSince,
     markCreateUncertain,
     clearCreateUncertain,

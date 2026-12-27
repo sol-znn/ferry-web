@@ -552,6 +552,8 @@ func TestZenonCreatePendingGuardAndCheckPending(t *testing.T) {
 	_, hash, _ := NewSecret()
 	htlcID := strings.Repeat("ab", 32)
 	var returnHTLC bool
+	htlcInContract := true
+	tipUnix := now
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -559,6 +561,10 @@ func TestZenonCreatePendingGuardAndCheckPending(t *testing.T) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		switch req.Method {
+		case "ledger.getFrontierMomentum":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{
+				"height": 100, "timestamp": tipUnix, "chainIdentifier": 69,
+			}})
 		case "ledger.getAccountBlocksByPage":
 			if !returnHTLC {
 				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{
@@ -579,8 +585,11 @@ func TestZenonCreatePendingGuardAndCheckPending(t *testing.T) {
 				"count": 1, "more": false,
 			}})
 		case "embedded.htlc.getById":
-			if !returnHTLC {
-				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": nil})
+			if !returnHTLC || !htlcInContract {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0", "id": 1,
+					"error": map[string]any{"code": -32000, "message": "data non existent"},
+				})
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{
@@ -626,14 +635,21 @@ func TestZenonCreatePendingGuardAndCheckPending(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Mark pending before calling walletSend; planCreate must refuse.
+	// 1. Pre-send claim marks CreatePendingAt + CreatePendingUnsettled, commits
+	//    the contract, refuses duplicate claims, and blocks planCreate.
 	pendBody, _ := json.Marshal(map[string]any{"id": sw.ID})
 	if _, err := handleZenonCreatePending(t.Context(), api, pendBody); err != nil {
-		t.Fatalf("handleZenonCreatePending: %v", err)
+		t.Fatalf("handleZenonCreatePending claim: %v", err)
+	}
+	if _, err := handleZenonCreatePending(t.Context(), api, pendBody); err == nil {
+		t.Fatal("handleZenonCreatePending allowed a duplicate pre-send claim")
 	}
 	loaded, _ := st.Load(sw.ID)
-	if loaded.Zenon.CreatePendingAt == nil {
-		t.Fatal("CreatePendingAt not persisted on swap")
+	if loaded.Zenon.CreatePendingAt == nil || !loaded.Zenon.CreatePendingUnsettled {
+		t.Fatalf("claim did not persist pending/unsettled: %+v", loaded.Zenon)
+	}
+	if committed, _ := loaded.ContractCommitted(); !committed {
+		t.Fatal("ContractCommitted returned false while CreatePendingAt is set")
 	}
 	mgr := &Manager{Store: st, Chain: &stubBackend{feeRate: 2}, Znn: znn.New(srv.URL), Network: "regtest"}
 	p := &walletBlockPlan{Block: newWalletBlock(69, self)}
@@ -642,72 +658,171 @@ func TestZenonCreatePendingGuardAndCheckPending(t *testing.T) {
 		t.Fatalf("planCreate allowed second create while CreatePendingAt is set: %v", err)
 	}
 
-	// 2. If handleWalletSent rejects a mismatched block (e.g. account switched
-	//    in Syrius), CreatePendingAt MUST remain set so no second create occurs.
-	sentBody, _ := json.Marshal(map[string]any{
-		"id":     sw.ID,
-		"action": "create",
-		"hash":   strings.Repeat("cd", 32),
-		"block": map[string]any{
-			"address":   peer, // wrong signer
-			"toAddress": znn.HtlcContractAddress,
-		},
-		"settings": map[string]any{"network": "regtest", "znnUrl": srv.URL},
-	})
-	if _, err := handleWalletSent(t.Context(), api, sentBody); err == nil {
-		t.Fatal("handleWalletSent accepted mismatched signer")
-	}
-	afterMismatch, _ := st.Load(sw.ID)
-	if afterMismatch.Zenon.CreatePendingAt == nil {
-		t.Fatal("CreatePendingAt was cleared after handleWalletSent mismatch")
-	}
-
-	// 3. Immediate handleZenonCheckPending on an empty chain must NOT clear
-	//    CreatePendingAt before createPendingMinWait elapses.
+	// 1b. While CreatePendingUnsettled is true (e.g. tab reloaded mid-Syrius
+	//     prompt), aging 90s must NOT clear the guard (requires 11m unsettled wait).
 	checkBody, _ := json.Marshal(map[string]any{
 		"id":       sw.ID,
 		"settings": map[string]any{"network": "regtest", "znnUrl": srv.URL},
 	})
-	resRaw, err := handleZenonCheckPending(t.Context(), api, checkBody)
-	if err != nil {
-		t.Fatalf("handleZenonCheckPending (early): %v", err)
-	}
-	res := resRaw.(map[string]any)
-	if res["found"].(bool) || res["cleared"].(bool) || res["waitSeconds"].(int) <= 0 {
-		t.Fatalf("early empty check cleared guard or missed waitSeconds: %+v", res)
-	}
-	stillPending, _ := st.Load(sw.ID)
-	if stillPending.Zenon.CreatePendingAt == nil {
-		t.Fatal("early empty check cleared CreatePendingAt")
-	}
-
-	// 4. Once createPendingMinWait has elapsed and the chain is still empty,
-	//    handleZenonCheckPending clears CreatePendingAt.
-	old := time.Now().UTC().Add(-(createPendingMinWait + 5*time.Second))
-	stillPending.Zenon.CreatePendingAt = &old
-	if err := st.Save(stillPending); err != nil {
+	aged90 := time.Now().UTC().Add(-90 * time.Second)
+	loaded.Zenon.CreatePendingAt = &aged90
+	if err := st.Save(loaded); err != nil {
 		t.Fatal(err)
 	}
-	resRaw, err = handleZenonCheckPending(t.Context(), api, checkBody)
+	resRaw, err := handleZenonCheckPending(t.Context(), api, checkBody)
 	if err != nil {
-		t.Fatalf("handleZenonCheckPending (aged): %v", err)
+		t.Fatalf("handleZenonCheckPending (unsettled 90s): %v", err)
 	}
-	res = resRaw.(map[string]any)
-	if res["found"].(bool) || !res["cleared"].(bool) {
-		t.Fatalf("aged empty check did not clear guard: %+v", res)
-	}
-	cleared, _ := st.Load(sw.ID)
-	if cleared.Zenon.CreatePendingAt != nil {
-		t.Fatal("CreatePendingAt still set after aged empty check")
+	res := resRaw.(map[string]any)
+	if res["cleared"].(bool) || !res["unsettled"].(bool) || res["waitSeconds"].(int) <= 0 {
+		t.Fatalf("unsettled create cleared at 90s after reload: %+v", res)
 	}
 
-	// 5. Even within createPendingMinWait, if the HTLC IS found on chain,
-	//    handleZenonCheckPending adopts it and clears CreatePendingAt.
+	// 2. Definite pre-send decline clears the claim cleanly.
+	clearBody, _ := json.Marshal(map[string]any{"id": sw.ID, "clearDefiniteNotSent": true})
+	if _, err := handleZenonCreatePending(t.Context(), api, clearBody); err != nil {
+		t.Fatalf("clearDefiniteNotSent: %v", err)
+	}
+	afterDecline, _ := st.Load(sw.ID)
+	if afterDecline.Zenon.CreatePendingAt != nil || afterDecline.Zenon.CreatePendingUnsettled {
+		t.Fatalf("clearDefiniteNotSent did not clear pending state: %+v", afterDecline.Zenon)
+	}
+
+	// 3. Real handleWalletSent mismatch (sending valid proposed + signed with a
+	//    different signer) MUST run diffSignedBlock, re-stamp CreatePendingAt,
+	//    store CreatePendingHash, refuse clearDefiniteNotSent, and NEVER clear
+	//    on an empty chain search even hours later.
 	if _, err := handleZenonCreatePending(t.Context(), api, pendBody); err != nil {
 		t.Fatal(err)
 	}
-	returnHTLC = true
+	prop := proposal()
+	prop.Address = self
+	signedMismatch := signedFrom(prop)
+	signedMismatch["address"] = peer // user switched account in Syrius
+	mismatchHash := strings.Repeat("cd", 32)
+	sentBody, _ := json.Marshal(map[string]any{
+		"id":       sw.ID,
+		"action":   "create",
+		"hash":     mismatchHash,
+		"proposed": prop,
+		"signed":   signedMismatch,
+		"settings": map[string]any{"network": "regtest", "znnUrl": srv.URL},
+	})
+	if _, err := handleWalletSent(t.Context(), api, sentBody); err == nil ||
+		!strings.Contains(err.Error(), "not the one this page built") {
+		t.Fatalf("handleWalletSent did not report real signed-block mismatch: %v", err)
+	}
+	afterMismatch, _ := st.Load(sw.ID)
+	if afterMismatch.Zenon.CreatePendingAt == nil || afterMismatch.Zenon.CreatePendingHash != mismatchHash {
+		t.Fatalf("mismatch did not persist CreatePendingAt/Hash: %+v", afterMismatch.Zenon)
+	}
+	if _, err := handleZenonCreatePending(t.Context(), api, clearBody); err == nil {
+		t.Fatal("clearDefiniteNotSent cleared a CreatePendingHash")
+	}
+	wayOld := time.Now().UTC().Add(-2 * time.Hour)
+	afterMismatch.Zenon.CreatePendingAt = &wayOld
+	if err := st.Save(afterMismatch); err != nil {
+		t.Fatal(err)
+	}
 	resRaw, err = handleZenonCheckPending(t.Context(), api, checkBody)
+	if err != nil {
+		t.Fatalf("handleZenonCheckPending (with hash): %v", err)
+	}
+	res = resRaw.(map[string]any)
+	if res["cleared"].(bool) || !strings.Contains(res["error"].(string), mismatchHash) {
+		t.Fatalf("empty search cleared CreatePendingHash or hid hash: %+v", res)
+	}
+
+	// 4. Re-stamping on settlement (70s in Syrius, then uncertain outcome) +
+	//    lagging Zenon node rejection + clearing once synced and past wait.
+	sw2 := &Swap{
+		ID: "cc00000000000003", Network: "regtest", Role: RoleInitiator, Leg: LegReceive,
+		State: StateAwaitingFunding, Key: mustKey(t), SecretHash: hash, AmountSats: 400_000,
+		Contract: []byte{0x51}, ContractAddr: regtestDest, DestAddr: regtestDest,
+		LockTime: now + 24*3600,
+		Zenon: ZenonLeg{
+			SelfAddress:       self,
+			PeerAddress:       peer,
+			AmountDisplay:     "10",
+			ExpirationSeconds: 48 * 3600,
+		},
+	}
+	if err := st.Save(sw2); err != nil {
+		t.Fatal(err)
+	}
+	pend2Body, _ := json.Marshal(map[string]any{"id": sw2.ID})
+	check2Body, _ := json.Marshal(map[string]any{
+		"id":       sw2.ID,
+		"settings": map[string]any{"network": "regtest", "znnUrl": srv.URL},
+	})
+	if _, err := handleZenonCreatePending(t.Context(), api, pend2Body); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate 70s spent in Syrius before missing-hash reply arrives and settles.
+	s2, _ := st.Load(sw2.ID)
+	t70 := time.Now().UTC().Add(-70 * time.Second)
+	s2.Zenon.CreatePendingAt = &t70
+	_ = st.Save(s2)
+	settleBody, _ := json.Marshal(map[string]any{"id": sw2.ID, "settle": true, "unsettled": false})
+	if _, err := handleZenonCreatePending(t.Context(), api, settleBody); err != nil {
+		t.Fatalf("settle re-stamp: %v", err)
+	}
+	resRaw, err = handleZenonCheckPending(t.Context(), api, check2Body)
+	if err != nil {
+		t.Fatalf("immediate check after settle: %v", err)
+	}
+	res = resRaw.(map[string]any)
+	if res["cleared"].(bool) || res["waitSeconds"].(int) <= 0 {
+		t.Fatalf("re-stamped settle cleared immediately: %+v", res)
+	}
+	// Now age past 60s, but point at a lagging node 14 minutes behind -> MUST NOT clear.
+	s2, _ = st.Load(sw2.ID)
+	old65 := time.Now().UTC().Add(-(createPendingMinWait + 5*time.Second))
+	s2.Zenon.CreatePendingAt = &old65
+	_ = st.Save(s2)
+	tipUnix = now - 14*60
+	resRaw, err = handleZenonCheckPending(t.Context(), api, check2Body)
+	if err != nil {
+		t.Fatalf("lagging node check: %v", err)
+	}
+	res = resRaw.(map[string]any)
+	if res["cleared"].(bool) || !strings.Contains(res["error"].(string), "behind") {
+		t.Fatalf("lagging node cleared pending create: %+v", res)
+	}
+	// Once node catches up to current time, empty check clears cleanly.
+	tipUnix = now
+	resRaw, err = handleZenonCheckPending(t.Context(), api, check2Body)
+	if err != nil {
+		t.Fatalf("synced aged check: %v", err)
+	}
+	res = resRaw.(map[string]any)
+	if res["found"].(bool) || !res["cleared"].(bool) {
+		t.Fatalf("synced aged empty check did not clear guard: %+v", res)
+	}
+
+	// 5. Unadopted candidate on chain returns {found: true, cleared: false} and
+	//    keeps CreatePendingAt set; once in contract, adopts it and refuses any
+	//    subsequent handleZenonCreatePending claim.
+	if _, err := handleZenonCreatePending(t.Context(), api, pend2Body); err != nil {
+		t.Fatal(err)
+	}
+	returnHTLC = true
+	htlcInContract = false
+	resRaw, err = handleZenonCheckPending(t.Context(), api, check2Body)
+	if err != nil {
+		t.Fatalf("unadopted candidate returned raw error: %v", err)
+	}
+	res = resRaw.(map[string]any)
+	if !res["found"].(bool) || res["cleared"].(bool) {
+		t.Fatalf("unadopted candidate did not report found=true cleared=false: %+v", res)
+	}
+	stillP2, _ := st.Load(sw2.ID)
+	if stillP2.Zenon.CreatePendingAt == nil {
+		t.Fatal("unadopted candidate cleared CreatePendingAt")
+	}
+
+	htlcInContract = true
+	resRaw, err = handleZenonCheckPending(t.Context(), api, check2Body)
 	if err != nil {
 		t.Fatalf("handleZenonCheckPending (found): %v", err)
 	}
@@ -715,8 +830,11 @@ func TestZenonCreatePendingGuardAndCheckPending(t *testing.T) {
 	if !res["found"].(bool) || !res["cleared"].(bool) {
 		t.Fatalf("found HTLC was not adopted: %+v", res)
 	}
-	adopted, _ := st.Load(sw.ID)
+	adopted, _ := st.Load(sw2.ID)
 	if adopted.Zenon.HtlcID != htlcID || adopted.Zenon.CreatePendingAt != nil {
 		t.Fatalf("adopted swap state wrong: htlcId=%q pending=%v", adopted.Zenon.HtlcID, adopted.Zenon.CreatePendingAt)
+	}
+	if _, err := handleZenonCreatePending(t.Context(), api, pend2Body); err == nil {
+		t.Fatal("handleZenonCreatePending accepted claim when HtlcID is already set")
 	}
 }

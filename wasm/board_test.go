@@ -1165,4 +1165,32 @@ func TestReadPostAndValidateEnforceBounds(t *testing.T) {
 	if _, err := OpenTake(id, hugeTakeTags); err == nil || !strings.Contains(err.Error(), "exceed") {
 		t.Fatalf("OpenTake did not reject oversized tags before verifyEvent: %v", err)
 	}
+	// Oversized ID, PubKey, or Sig are rejected in checkEventBounds before verifyEvent.
+	for name, bad := range map[string]*NostrEvent{
+		"oversized id":     {Kind: boardKind, ID: strings.Repeat("a", 65), Content: "{}"},
+		"oversized pubkey": {Kind: presenceKind, PubKey: strings.Repeat("b", 65), Content: "{}"},
+		"oversized sig":    {Kind: takeKind, Sig: strings.Repeat("c", 129), Content: "short"},
+	} {
+		if err := checkEventBounds(bad, "test", maxPostContentBytes); err == nil {
+			t.Fatalf("checkEventBounds accepted %s", name)
+		}
+	}
+
+	// 5. Legacy posts with LockHours in (166..720] can still be withdrawn
+	//    (StatusVoid) or marked done (StatusDone), while new StatusOpen posts
+	//    above maxLockHours remain refused.
+	for _, status := range []string{StatusVoid, StatusDone} {
+		for _, hrs := range []int{200, 720} {
+			p := samplePost("abcd1234")
+			p.Status = status
+			p.LockHours = hrs
+			ev, err := SealPost(id, p)
+			if err != nil {
+				t.Fatalf("SealPost(%s, lockHours=%d) refused legacy withdrawal: %v", status, hrs, err)
+			}
+			if _, err := ReadPost(ev, p.Network, time.Now()); err != nil {
+				t.Fatalf("ReadPost(%s, lockHours=%d) refused legacy withdrawal: %v", status, hrs, err)
+			}
+		}
+	}
 }
