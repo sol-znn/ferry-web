@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -776,7 +777,7 @@ func TestBtcFundingBlockerAndLiveCheck(t *testing.T) {
 
 	htlcLive := true
 	htlcHTTP503 := false
-	delayGetByID := false
+	var waitUntilUnix atomic.Int64
 	htlcExp := now + 30*3600
 	htlcAmt := "1000000000"
 	htlcExistedInLedger := true
@@ -792,9 +793,6 @@ func TestBtcFundingBlockerAndLiveCheck(t *testing.T) {
 		}
 		switch req.Method {
 		case "embedded.htlc.getById":
-			if delayGetByID {
-				time.Sleep(1500 * time.Millisecond)
-			}
 			if htlcHTTP503 {
 				http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 				return
@@ -822,6 +820,11 @@ func TestBtcFundingBlockerAndLiveCheck(t *testing.T) {
 		case "ledger.getFrontierMomentum":
 			reply(map[string]any{"timestamp": now, "height": 100})
 		case "embedded.token.getByZts":
+			if until := waitUntilUnix.Load(); until > 0 {
+				for time.Now().Unix() < until {
+					time.Sleep(25 * time.Millisecond)
+				}
+			}
 			reply(map[string]any{"tokenStandard": znn.ZnnTokenStandard, "decimals": 8, "symbol": "ZNN"})
 		default:
 			reply(nil)
@@ -1056,21 +1059,25 @@ func TestBtcFundingBlockerAndLiveCheck(t *testing.T) {
 	}
 
 	// 5d. Post-VerifyZenon BtcFundingBlockerAt gate: contract locktime passes
-	// the initial check right at the 2h boundary, VerifyZenon succeeds after a
-	// slow RPC round-trip, and the second BtcFundingBlockerAt check catches
-	// that the locktime crossed under 2h during the call.
-	edgeLock := time.Now().Unix() + int64(MinLegRemaining/time.Second) + 1
+	// both the initial BtcFundingBlockerAt check and VerifyZenon's RejectReason
+	// check, then crosses under 2h during embedded.token.getByZts (after
+	// RejectReason was computed) so VerifyZenon itself succeeds and the
+	// post-VerifyZenon BtcFundingBlockerAt check in handleBtcFundingCheck is
+	// what catches it.
+	edgeLock := time.Now().Unix() + int64(MinLegRemaining/time.Second) + 2
 	htlcExp = edgeLock + 4*3600
 	zEdge := baseZ
 	zEdge.HtlcID = htlcID
 	zEdge.Verified = true
 	zEdge.ExpirationTime = htlcExp
 	swPostCheck := mkPart("bb01000000000059", edgeLock, zEdge)
-	delayGetByID = true
-	if _, err := checkReq(swPostCheck.ID, node.URL); err == nil || !strings.Contains(err.Error(), "minimum needed") {
+	waitUntilUnix.Store(edgeLock - int64(MinLegRemaining/time.Second) + 1)
+	if _, err := checkReq(swPostCheck.ID, node.URL); err == nil ||
+		!strings.Contains(err.Error(), "minimum needed") ||
+		strings.Contains(err.Error(), "live re-check") {
 		t.Fatalf("post-VerifyZenon blocker check did not catch locktime crossing under 2h: %v", err)
 	}
-	delayGetByID = false
+	waitUntilUnix.Store(0)
 
 	// 6. Participant with valid locktime and live valid Zenon HTLC -> passes,
 	// unless network mismatches, already funded, or already broadcast without AllowResend.

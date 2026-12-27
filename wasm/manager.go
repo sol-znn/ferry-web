@@ -1674,10 +1674,13 @@ func (m *Manager) FindZenonHtlc(ctx context.Context, id string) (*Swap, *znn.Htl
 	for _, c := range candidates {
 		info, gerr := client.GetHtlcByID(ctx, c.ID)
 		if gerr != nil {
-			// Gone from the contract: unlocked, reclaimed, or never confirmed.
-			// It is not the entry to adopt, and saying so by id is what lets a
-			// user tell "already settled" from "wrong hash".
-			rejected = append(rejected, fmt.Sprintf("%s is no longer in the contract", c.ID))
+			// Distinguish an authoritative "not found" (unlocked, reclaimed,
+			// or never confirmed) from a transient node/HTTP error.
+			if znn.IsNotFound(gerr) {
+				rejected = append(rejected, fmt.Sprintf("%s is no longer in the contract", c.ID))
+			} else {
+				rejected = append(rejected, fmt.Sprintf("%s could not be read from the node: %v", c.ID, gerr))
+			}
 			continue
 		}
 		w := want

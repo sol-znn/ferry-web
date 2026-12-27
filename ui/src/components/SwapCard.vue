@@ -1233,46 +1233,48 @@ async function downloadRecovery() {
       </Handoff>
 
       <!-- Step: fund it (withheld whenever fundingBlocked is true, including
-           after a blocked resend or a dust payment, while preserving any
-           prior broadcast notice without re-exposing the address) -->
-      <Note
-        v-if="fundingBlocked"
-        variant="warn"
-        :summary="
-          swap.btcFundingBlockerReason === 'btc_expired' ||
-          swap.btcFundingBlockerReason === 'btc_near_expiry'
-            ? 'Do not fund Bitcoin: this contract timelock is past or too close'
-            : swap.btcFundingBlockerReason === 'zenon_expired' ||
-                swap.btcFundingBlockerReason === 'zenon_near_expiry' ||
-                swap.btcFundingBlockerReason === 'zenon_ordering'
-              ? 'Do not fund Bitcoin: their Zenon HTLC is expired or out of order'
-              : 'Not funding Bitcoin yet: waiting for their verified Zenon HTLC'
-        "
-      >
-        <p>
-          {{
-            swap.btcFundingBlocker
-              ? swap.btcFundingBlocker.charAt(0).toUpperCase() + swap.btcFundingBlocker.slice(1)
-              : 'Do not pay this Bitcoin contract until the initiator’s Zenon HTLC has passed verification.'
-          }}.
-        </p>
-        <p v-if="swap.fundingShort" class="mt-2">
-          A short payment ({{ sats(swap.funding?.value ?? 0) }} of {{ sats(swap.amountSats) }}) is
-          currently at this contract; do not send more Bitcoin while funding is blocked.
-        </p>
-        <p
-          v-else-if="
-            swap.btcFundingBlockerReason === 'zenon_missing' ||
-            swap.btcFundingBlockerReason === 'zenon_unverified'
+           after a blocked resend or a dust payment, while keeping any prior
+           broadcast notice visible outside the collapsible Note without
+           re-exposing the address) -->
+      <template v-if="fundingBlocked">
+        <Note
+          variant="warn"
+          :summary="
+            swap.btcFundingBlockerReason === 'btc_expired' ||
+            swap.btcFundingBlockerReason === 'btc_near_expiry'
+              ? 'Do not fund Bitcoin: this contract timelock is past or too close'
+              : swap.btcFundingBlockerReason === 'zenon_expired' ||
+                  swap.btcFundingBlockerReason === 'zenon_near_expiry' ||
+                  swap.btcFundingBlockerReason === 'zenon_ordering'
+                ? 'Do not fund Bitcoin: their Zenon HTLC is expired or out of order'
+                : 'Not funding Bitcoin yet: waiting for their verified Zenon HTLC'
           "
-          class="mt-2"
         >
-          The payment address and send button appear &mdash; and Auto Mode funds &mdash; once their
-          Zenon HTLC is verified in the Zenon section below.
-        </p>
+          <p>
+            {{
+              swap.btcFundingBlocker
+                ? swap.btcFundingBlocker.charAt(0).toUpperCase() + swap.btcFundingBlocker.slice(1)
+                : 'Do not pay this Bitcoin contract until the initiator’s Zenon HTLC has passed verification.'
+            }}.
+          </p>
+          <p v-if="swap.fundingShort" class="mt-2">
+            A short payment ({{ sats(swap.funding?.value ?? 0) }} of {{ sats(swap.amountSats) }}) is
+            currently at this contract; do not send more Bitcoin while funding is blocked.
+          </p>
+          <p
+            v-else-if="
+              swap.btcFundingBlockerReason === 'zenon_missing' ||
+              swap.btcFundingBlockerReason === 'zenon_unverified'
+            "
+            class="mt-2"
+          >
+            The payment address and send button appear &mdash; and Auto Mode funds &mdash; once
+            their Zenon HTLC is verified in the Zenon section below.
+          </p>
+        </Note>
         <div
           v-if="fundingSent"
-          class="mt-2 grid gap-1.5 rounded-md border border-success/40 bg-success/5 p-3 text-foreground"
+          class="grid gap-1.5 rounded-md border border-success/40 bg-success/5 p-3 text-foreground"
         >
           <p class="flex items-center gap-1.5 text-sm font-semibold text-success">
             <CircleCheckIcon class="size-3.5 shrink-0" aria-hidden="true" />
@@ -1284,7 +1286,7 @@ async function downloadRecovery() {
             label="Waiting for a node to list it — do not send a second payment."
           />
         </div>
-      </Note>
+      </template>
       <section
         v-else-if="needsFunding"
         class="grid gap-3 rounded-lg border border-primary/50 bg-primary/5 p-3"
