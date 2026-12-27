@@ -203,6 +203,11 @@ func (s *Store) SaveIfAbsent(sw *Swap) (bool, error) {
 		return false, fmt.Errorf("could not save swap %s: %w", sw.ID, err)
 	}
 	sw.Version = next.Version
+	// If the imported swap outranks any pre-existing duplicate claimant in this
+	// store, persist those withdrawals immediately so they cannot linger on disk.
+	if normHtlcID(next.Zenon.HtlcID) != "" {
+		_ = s.listLocked("")
+	}
 	return true, nil
 }
 
@@ -254,15 +259,31 @@ func (s *Store) Delete(id string) error {
 
 // Load reads one swap by id.
 func (s *Store) Load(id string) (*Swap, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	sw, err := s.loadRaw(id)
 	if err != nil {
 		return nil, err
 	}
-	if (sw.Zenon.Verified || sw.Zenon.VerifyPending) && normHtlcID(sw.Zenon.HtlcID) != "" {
-		if winner := duplicateHtlcWinner(sw, s.listRawLocked(sw.ID)); winner != nil {
-			withdrawDuplicateVerdict(sw, winner.ID)
+	if normHtlcID(sw.Zenon.HtlcID) != "" {
+		// Persist any duplicate-claim withdrawals across the store so a
+		// withdrawn pre-upgrade duplicate cannot come back if the winner is
+		// later deleted or fails a re-check.
+		peers := s.listRawLocked(sw.ID)
+		if sw.Zenon.Verified || sw.Zenon.VerifyPending {
+			if winner := duplicateHtlcWinner(sw, peers); winner != nil {
+				withdrawDuplicateVerdict(sw, winner.ID)
+				_ = s.saveLocked(sw)
+			}
+		}
+		all := append(peers, sw)
+		for _, o := range peers {
+			if (o.Zenon.Verified || o.Zenon.VerifyPending) && normHtlcID(o.Zenon.HtlcID) == normHtlcID(sw.Zenon.HtlcID) {
+				if winner := duplicateHtlcWinner(o, all); winner != nil {
+					withdrawDuplicateVerdict(o, winner.ID)
+					_ = s.saveLocked(o)
+				}
+			}
 		}
 	}
 	return sw, nil
@@ -295,8 +316,8 @@ func (s *Store) loadRaw(id string) (*Swap, error) {
 
 // List returns every stored swap, newest first.
 func (s *Store) List() ([]*Swap, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.listLocked(""), nil
 }
 
@@ -341,6 +362,7 @@ func (s *Store) listLocked(excludeID string) []*Swap {
 	}
 	for _, w := range toWithdraw {
 		withdrawDuplicateVerdict(w.sw, w.winnerID)
+		_ = s.saveLocked(w.sw)
 	}
 	if excludeID == "" {
 		return all
