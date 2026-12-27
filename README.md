@@ -279,7 +279,7 @@ below the 546 sat dust limit they receive nothing at all, because no node will
 relay the output. The refund branch hits the same wall, so the coins are stuck
 in both directions.
 
-Unlocking is about **323 vB**, which puts the hard floor at roughly **870 sat**
+Unlocking is about **324 vB**, which puts the hard floor at roughly **870 sat**
 at the 1 sat/vB network minimum. The practical floor is well above it: a
 contract sits for the length of its timelock and the fee market a day from now
 is not today's.
@@ -657,9 +657,11 @@ reading the repository.
 | [docs/REVIEW-2026-09.md](docs/REVIEW-2026-09.md)       | A full defect review, what was found and what was fixed                   |
 | [docs/DEPLOY.md](docs/DEPLOY.md)                       | The two instances, GitHub Pages, other hosts, and running it offline      |
 
-The Bitcoin contract script is the well-established atomic-swap template
-popularised by `decred/atomicswap`, kept deliberately so any tool that
-understands that template can audit or spend a contract Ferry produces.
+The Bitcoin contract script adapts the `decred/atomicswap` P2SH HTLC template
+by replacing `OP_SIZE 32 OP_EQUALVERIFY` with `OP_SIZE 33 OP_LESSTHAN OP_VERIFY`
+so every non-empty preimage Zenon's HTLC accepts (`len <= keyMaxSize = 32`) can
+also redeem Bitcoin. Legacy exact-32 contracts remain supported for offline
+recovery and refunds.
 
 ## License
 

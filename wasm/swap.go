@@ -428,6 +428,11 @@ func (s *Swap) FundingCommitBlocker() string {
 	if !s.ZenonCreateWaitsOnBtc() {
 		return ""
 	}
+	if len(s.Contract) > 0 {
+		if details, err := ParseContract(s.Contract); err == nil && details.ExactSecretSize {
+			return "the Bitcoin contract requires an exact 32-byte preimage while Zenon accepts shorter ones; rebuild with a bounded <=32-byte contract before locking ZNN"
+		}
+	}
 	f := s.Funding
 	switch {
 	case f == nil:

@@ -3,12 +3,16 @@ package main
 import (
 	"bytes"
 	"encoding/hex"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/txscript"
+	"github.com/zenon/ferry-web/wasm/chain"
+	"github.com/zenon/ferry-web/wasm/znn"
 )
 
 // regtestDest is an arbitrary regtest address used as the payout target in
@@ -527,14 +531,174 @@ func TestBoundedContractAcceptsShortPreimages(t *testing.T) {
 		t.Fatal("BuildRedeem accepted a 33-byte preimage")
 	}
 
-	// SHA-256("") must be refused everywhere because an empty preimage is public.
+	// SHA-256("") must be refused on BuildContract, Create, Offer, AuditContract
+	// and BuildRedeem, while ParseContract and BuildRefund still allow refunding
+	// a pre-existing contract.
 	emptyHash := SHA256(nil)
 	if _, err := BuildContract(refundKey.PKH, redeemKey.PKH, locktime, emptyHash); err == nil {
 		t.Fatal("BuildContract accepted SHA-256 of the empty preimage")
 	}
-	badScript := buildTemplate(t, SecretSize, emptyHash, redeemKey.PKH, locktime, refundKey.PKH)
-	if _, err := ParseContract(badScript); err == nil {
-		t.Fatal("ParseContract accepted SHA-256 of the empty preimage")
+	legacyEmpty := buildTemplate(t, SecretSize, emptyHash, redeemKey.PKH, time.Now().Add(-time.Hour).Unix(), refundKey.PKH)
+	if _, err := ParseContract(legacyEmpty); err != nil {
+		t.Fatalf("ParseContract blocked parsing an existing SHA-256('') contract for refund: %v", err)
+	}
+	if _, err := BuildRefund(legacyEmpty, funding, refundKey, regtestDest, 2.0, params); err != nil {
+		t.Fatalf("BuildRefund blocked refunding an existing SHA-256('') contract: %v", err)
+	}
+	if _, err := BuildRedeem(legacyEmpty, funding, redeemKey, []byte{}, regtestDest, 2.0, params); err == nil {
+		t.Fatal("BuildRedeem accepted an empty preimage")
+	}
+}
+
+// Every single 1-byte secret (0x00..0xff) -- including 0x00 (which requires
+// OP_DATA_1 0x00 instead of OP_0), 0x01..0x10 (OP_1..OP_16), and 0x81
+// (OP_1NEGATE) -- must pass BuildRedeem under StandardVerifyFlags, recover via
+// ExtractSecret, and transition Refresh to StateRedeemed with sw.Secret set.
+func TestAll256OneByteSecretsRedeemExtractAndRefresh(t *testing.T) {
+	params := &chaincfg.RegressionNetParams
+	refundKey, redeemKey := mustKey(t), mustKey(t)
+	locktime := time.Now().Add(24 * time.Hour).Unix()
+
+	for b := 0; b < 256; b++ {
+		secret := []byte{byte(b)}
+		hash := SHA256(secret)
+		contract, err := BuildContract(refundKey.PKH, redeemKey.PKH, locktime, hash)
+		if err != nil {
+			t.Fatalf("0x%02x BuildContract: %v", b, err)
+		}
+		pkScript, err := contractPkScript(contract, params)
+		if err != nil {
+			t.Fatalf("0x%02x contractPkScript: %v", b, err)
+		}
+		funding := FundingOutput{
+			TxID:        "5ae77294d1bd1dea7fce8b235ae89b80585424aeaa907f181282db9ed9b9fd0a",
+			Vout:        0,
+			Value:       100_000,
+			PkScriptHex: hex.EncodeToString(pkScript),
+		}
+		spend, err := BuildRedeem(contract, funding, redeemKey, secret, regtestDest, 2.0, params)
+		if err != nil {
+			t.Fatalf("0x%02x BuildRedeem: %v", b, err)
+		}
+		tx, err := DecodeRawTx(spend.RawHex)
+		if err != nil {
+			t.Fatalf("0x%02x DecodeRawTx: %v", b, err)
+		}
+		got, err := ExtractSecret([][]byte{tx.TxIn[0].SignatureScript}, hash)
+		if err != nil || !bytes.Equal(got, secret) {
+			t.Fatalf("0x%02x ExtractSecret got %x (%v), want %x", b, got, err, secret)
+		}
+		// Spot-check the critical minimal-push values (0x00, 0x01, 0x05, 0x10,
+		// 0x42, 0x81, 0xff) end-to-end through Manager.Refresh -> absorbSpend.
+		if b == 0x00 || b == 0x01 || b == 0x05 || b == 0x10 || b == 0x42 || b == 0x81 || b == 0xff {
+			addr, _ := ContractAddress(contract, params)
+			backend := &stubBackend{
+				feeRate:  2,
+				utxos:    []chain.UTXO{{TxID: funding.TxID, Vout: 0, Value: funding.Value}},
+				outspend: chain.Outspend{Spent: true, TxID: spend.TxID},
+				rawTx:    map[string]string{spend.TxID: spend.RawHex},
+			}
+			m := newManager(t, backend)
+			sw := &Swap{
+				ID: "aabbccddeeff0011", Network: "regtest", Role: RoleParticipant, Leg: LegSend,
+				State: StateFunded, Key: refundKey, CounterpartyPKH: redeemKey.PKH,
+				SecretHash: hash, LockTime: locktime, Contract: contract,
+				ContractAddr: addr.String(), AmountSats: funding.Value, DestAddr: regtestDest,
+				Funding: &funding,
+			}
+			if err := m.Store.Save(sw); err != nil {
+				t.Fatalf("0x%02x Save: %v", b, err)
+			}
+			refreshed, err := m.Refresh(t.Context(), sw.ID)
+			if err != nil {
+				t.Fatalf("0x%02x Refresh: %v", b, err)
+			}
+			if refreshed.State != StateRedeemed || !bytes.Equal(refreshed.Secret, secret) {
+				t.Fatalf("0x%02x Refresh got state=%s secret=%x, want redeemed with %x",
+					b, refreshed.State, refreshed.Secret, secret)
+			}
+		}
+	}
+}
+
+// Legacy exact-32 contracts already on a participant's record must be blocked
+// on re-audit, in FundingCommitBlocker, and in planCreate, while existing
+// legacy contracts still work in BuildRedeem, BuildRefund, and Rebuild.
+func TestLegacyContractBlockedForParticipantButRecoverable(t *testing.T) {
+	params := &chaincfg.RegressionNetParams
+	refundKey, redeemKey := mustKey(t), mustKey(t)
+	secret, hash, _ := NewSecret()
+	lockPast := time.Now().Add(-time.Hour).Unix()
+	lockFuture := time.Now().Add(48 * time.Hour).Unix()
+
+	// 1. Legacy contract BuildRedeem, BuildRefund, and offline Rebuild all work.
+	legacyPast, err := buildLegacyExactContract(refundKey.PKH, redeemKey.PKH, lockPast, hash)
+	if err != nil {
+		t.Fatalf("buildLegacyExactContract: %v", err)
+	}
+	pkScript, _ := contractPkScript(legacyPast, params)
+	addr, _ := ContractAddress(legacyPast, params)
+	funding := FundingOutput{
+		TxID:        "5ae77294d1bd1dea7fce8b235ae89b80585424aeaa907f181282db9ed9b9fd0a",
+		Vout:        0,
+		Value:       100_000,
+		PkScriptHex: hex.EncodeToString(pkScript),
+	}
+	if _, err := BuildRedeem(legacyPast, funding, redeemKey, secret, regtestDest, 2.0, params); err != nil {
+		t.Fatalf("legacy BuildRedeem: %v", err)
+	}
+	if _, err := BuildRefund(legacyPast, funding, refundKey, regtestDest, 2.0, params); err != nil {
+		t.Fatalf("legacy BuildRefund: %v", err)
+	}
+	wif, _ := btcutil.NewWIF(refundKey.PrivKey(), params, true)
+	recJSON, _ := json.Marshal(recoveryFile{
+		SwapID: "deadbeef00000001", Network: "regtest", ContractHex: hex.EncodeToString(legacyPast),
+		ContractAddr: addr.String(), LockTime: lockPast, PrivateKey: wif.String(),
+		DestAddr: regtestDest, Funding: &funding,
+	})
+	if res, err := Rebuild(RebuildRequest{File: string(recJSON), FeeRate: 2.0}); err != nil || res.Action != "refund" {
+		t.Fatalf("legacy Rebuild refund: res=%+v err=%v", res, err)
+	}
+
+	// 2. A participant swap that already holds a legacy contract (from an older
+	// release) must fail re-audit, report a FundingCommitBlocker, and fail planCreate.
+	legacyFuture, _ := buildLegacyExactContract(refundKey.PKH, redeemKey.PKH, lockFuture, hash)
+	futurePK, _ := contractPkScript(legacyFuture, params)
+	futureAddr, _ := ContractAddress(legacyFuture, params)
+	m := newManager(t, &stubBackend{
+		feeRate: 2,
+		utxos: []chain.UTXO{{
+			TxID: funding.TxID, Vout: 0, Value: 400_000,
+			Status: chain.Status{Confirmed: true, BlockHeight: 99},
+		}},
+	})
+	sw := &Swap{
+		ID: "deadbeef00000002", Network: "regtest", Role: RoleParticipant, Leg: LegReceive,
+		State: StateFunded, Key: redeemKey, CounterpartyPKH: refundKey.PKH,
+		SecretHash: hash, LockTime: lockFuture, Contract: legacyFuture,
+		ContractAddr: futureAddr.String(), AmountSats: 400_000, DestAddr: regtestDest,
+		Funding: &FundingOutput{
+			TxID: funding.TxID, Vout: 0, Value: 400_000, Confirmed: true,
+			BlockHeight: 99, Confirmations: 2, PkScriptHex: hex.EncodeToString(futurePK),
+		},
+		Zenon: ZenonLeg{
+			SelfAddress: f03Mine, PeerAddress: f03Attacker,
+			TokenStandard: znn.ZnnTokenStandard, AmountDisplay: "10",
+			ExpirationSeconds: 24 * 3600,
+		},
+	}
+	if err := m.Store.Save(sw); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if _, err := m.AuditContract(sw.ID, hex.EncodeToString(legacyFuture)); err == nil {
+		t.Fatal("AuditContract returned nil when re-auditing an already-stored legacy contract on a participant")
+	}
+	if blocker := sw.FundingCommitBlocker(); !strings.Contains(blocker, "exact 32-byte") {
+		t.Fatalf("FundingCommitBlocker did not flag legacy contract: %q", blocker)
+	}
+	plan := &walletBlockPlan{Action: "create", Block: newWalletBlock(1, f03Mine)}
+	if err := planCreate(t.Context(), m, sw, f03Mine, &znn.Momentum{Timestamp: time.Now().Unix()}, plan); err == nil {
+		t.Fatal("planCreate allowed locking ZNN against a legacy exact-32 Bitcoin contract")
 	}
 }
 

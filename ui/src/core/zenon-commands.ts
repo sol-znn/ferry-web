@@ -143,10 +143,12 @@ export function znnCommands(sw: Swap, ctx: CommandContext = {}): string {
       lines.push('#')
       lines.push(
         ...comment(
-          'If you must use znn-cli, check on your own node, immediately before running ' +
-            `it, that the contract output is unspent, mined, holds ${sw.amountSats} sat, ` +
-            'and that the Bitcoin locktime is far enough away to fit this leg before it. ' +
-            'Then htlc.create takes, in order:',
+          'Do not use znn-cli to create this leg: znn-cli htlc.create hardcodes ' +
+            'keyMaxSize=255 with no flag to lower it, which lets the initiator unlock ' +
+            'Zenon with a >32-byte preimage that Bitcoin rejects. Use the wallet button ' +
+            'above (which sets keyMaxSize=32) after confirming on-chain that the contract ' +
+            `output is unspent, mined, holds ${sw.amountSats} sat, and leaves room before ` +
+            'the Bitcoin locktime. Terms for reference:',
         ),
       )
       // Each term through comment(), whole: these values come from the offer,
@@ -161,6 +163,7 @@ export function znnCommands(sw: Swap, ctx: CommandContext = {}): string {
             ? ` (over znn-cli's ${ZNN_CLI_MAX_HOURS}h cap: use the wallet)`
             : ''),
         '  hashtype   1  (SHA-256, what Bitcoin OP_SHA256 requires)',
+        '  keyMaxSize 32 (required: znn-cli hardcodes 255, which is unsafe on this leg)',
         `  hashlock   ${sw.secretHashHex}`,
       ]) {
         lines.push(...comment(term))

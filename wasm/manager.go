@@ -429,6 +429,16 @@ func (m *Manager) AuditContract(id, contractHex string) (*Swap, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkSecretHash(details.SecretHash); err != nil {
+		return nil, fmt.Errorf("contract %w", err)
+	}
+	if details.ExactSecretSize && sw.Role == RoleParticipant {
+		return nil, errors.New("this contract requires an exact 32-byte preimage (OP_SIZE 32 OP_EQUALVERIFY), " +
+			"but Zenon's HTLC contract enforces keyMaxSize only as an upper bound and accepts shorter preimages. " +
+			"An initiator could unlock your Zenon HTLC with a shorter secret that this Bitcoin contract rejects, " +
+			"then refund the Bitcoin after the locktime. Ask the counterparty to rebuild with a contract that " +
+			"accepts preimages up to 32 bytes (OP_SIZE 33 OP_LESSTHAN OP_VERIFY)")
+	}
 	params, err := sw.Params()
 	if err != nil {
 		return nil, err
@@ -459,13 +469,6 @@ func (m *Manager) AuditContract(id, contractHex string) (*Swap, error) {
 		}
 	}
 
-	if details.ExactSecretSize && sw.Role == RoleParticipant {
-		return nil, errors.New("this contract requires an exact 32-byte preimage (OP_SIZE 32 OP_EQUALVERIFY), " +
-			"but Zenon's HTLC contract enforces keyMaxSize only as an upper bound and accepts shorter preimages. " +
-			"An initiator could unlock your Zenon HTLC with a shorter secret that this Bitcoin contract rejects, " +
-			"then refund the Bitcoin after the locktime. Ask the counterparty to rebuild with a contract that " +
-			"accepts preimages up to 32 bytes (OP_SIZE 33 OP_LESSTHAN OP_VERIFY)")
-	}
 	if !bytes.Equal(details.PkhRedeem, sw.Key.PKH) {
 		return nil, fmt.Errorf("contract lets %s redeem, not this swap's key %s: "+
 			"you would not be able to claim these funds",
@@ -719,6 +722,11 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*Swap, error) {
 			sw.Zenon.UnlockSeen = true
 			sw.log("preimage recovered from the counterparty's Zenon unlock and checked against "+
 				"this swap's hash: %s", hex.EncodeToString(secret))
+		} else if errors.Is(ferr, znn.ErrPreimageTooLong) {
+			msg := fmt.Sprintf("WARNING: %v", ferr)
+			if !loggedOnce(sw, msg) {
+				sw.log("%s", msg)
+			}
 		} else if !loggedOnce(sw, noPreimageYetNote) {
 			// Once, not on every refresh: before they unlock, this failing is
 			// the normal state of the swap, not news.
@@ -1323,6 +1331,14 @@ func zenonVerifyParams(sw *Swap) znn.VerifyParams {
 		// is locked, which a counterparty satisfies by issuing their own token.
 		ExpectTokenStandard: sw.Zenon.AgreedToken(),
 	}
+	// When the counterparty is the initiator and unlocks OUR Zenon HTLC, its
+	// keyMaxSize must not exceed Bitcoin's 32-byte preimage ceiling (znn-cli
+	// hardcodes 255, which lets the initiator unlock with a >32-byte secret
+	// that Bitcoin rejects). An initiator-created HTLC is safe above 32 because
+	// Bitcoin's OP_SIZE < 33 already caps any secret revealed on Bitcoin.
+	if sw.SecretArrivesOnZenon() {
+		want.MaxKeyMaxSize = SecretSize
+	}
 	// Checking "recipient is me" against an HTLC this user created themselves
 	// would fail every time, and would skip the check that actually matters
 	// there: that it pays the counterparty.
@@ -1522,6 +1538,8 @@ func (m *Manager) VerifyZenon(ctx context.Context, id, htlcID string) (*Swap, *z
 					}
 					return sw, nil, fmt.Errorf("%s The preimage has been recovered and saved to "+
 						"this swap -- you can redeem the Bitcoin contract now.", fate.Explanation)
+				} else if errors.Is(ferr, znn.ErrPreimageTooLong) {
+					return nil, nil, fmt.Errorf("%w. %s %v", err, fate.Explanation, ferr)
 				}
 			}
 		}

@@ -371,6 +371,11 @@ type VerifyParams struct {
 	// was agreed and then not checked must not be reported as one that matched.
 	AmountUncheckable string
 
+	// MaxKeyMaxSize, when > 0, is the largest acceptable keyMaxSize. Set to 32
+	// for a participant's own Zenon HTLC so a keyMaxSize=255 entry (as created
+	// by znn-cli) is refused before the counterparty can unlock it with a
+	// >32-byte preimage that Bitcoin's contract rejects.
+	MaxKeyMaxSize int
 	// Now is the chain's own clock -- the frontier momentum timestamp. The
 	// contract compares expirationTime against momentum time, not against the
 	// verifying machine's wall clock, so every time comparison here uses this.
@@ -457,6 +462,13 @@ func (c *Client) Verify(info *HtlcInfo, want VerifyParams) error {
 	if info.KeyMaxSize < 32 {
 		problems = append(problems, fmt.Sprintf(
 			"keyMaxSize is %d, must be at least 32 to accept the 32-byte secret", info.KeyMaxSize))
+	}
+	if want.MaxKeyMaxSize > 0 && info.KeyMaxSize > want.MaxKeyMaxSize {
+		problems = append(problems, fmt.Sprintf(
+			"keyMaxSize is %d, must be at most %d so the counterparty cannot unlock Zenon with "+
+				"a preimage longer than Bitcoin's %d-byte limit (znn-cli hardcodes 255; use the "+
+				"Syrius wallet button instead)",
+			info.KeyMaxSize, want.MaxKeyMaxSize, want.MaxKeyMaxSize))
 	}
 	if want.SecretHashHex != "" {
 		got := info.HashLockHex()

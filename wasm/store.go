@@ -381,10 +381,8 @@ func (sw *Swap) validate() error {
 	if !bytes.Equal(btcutil.Hash160(sw.Key.Pub), sw.Key.PKH) {
 		return errors.New("has a pubkey hash that is not the hash of its public key")
 	}
-	if len(sw.SecretHash) != 0 {
-		if err := checkSecretHash(sw.SecretHash); err != nil {
-			return err
-		}
+	if len(sw.SecretHash) != 0 && len(sw.SecretHash) != 32 {
+		return fmt.Errorf("has a %d-byte secret hash, want 32", len(sw.SecretHash))
 	}
 	if len(sw.Secret) != 0 {
 		if len(sw.Secret) > SecretSize {

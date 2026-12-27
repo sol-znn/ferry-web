@@ -74,6 +74,9 @@ func SHA256(b []byte) []byte {
 // pkhRedeem can spend by revealing the secret; pkhRefund can spend only after
 // locktime has passed.
 func BuildContract(pkhRefund, pkhRedeem []byte, locktime int64, secretHash []byte) ([]byte, error) {
+	if err := checkSecretHash(secretHash); err != nil {
+		return nil, err
+	}
 	return buildContract(pkhRefund, pkhRedeem, locktime, secretHash, false)
 }
 
@@ -91,8 +94,8 @@ func buildContract(pkhRefund, pkhRedeem []byte, locktime int64, secretHash []byt
 	if len(pkhRedeem) != 20 {
 		return nil, fmt.Errorf("redeem pubkey hash must be 20 bytes, got %d", len(pkhRedeem))
 	}
-	if err := checkSecretHash(secretHash); err != nil {
-		return nil, err
+	if len(secretHash) != sha256.Size {
+		return nil, fmt.Errorf("secret hash must be %d bytes, got %d", sha256.Size, len(secretHash))
 	}
 	if err := validLockTime(locktime); err != nil {
 		return nil, err
@@ -258,8 +261,8 @@ func ParseContract(script []byte) (*ContractDetails, error) {
 	}
 
 	secretHash := tokens[5+shift].data
-	if err := checkSecretHash(secretHash); err != nil {
-		return nil, err
+	if len(secretHash) != sha256.Size {
+		return nil, fmt.Errorf("secret hash is %d bytes, want %d", len(secretHash), sha256.Size)
 	}
 	pkhRedeem := tokens[9+shift].data
 	if len(pkhRedeem) != 20 {
@@ -329,7 +332,14 @@ func RedeemSigScript(contract, sig, pubkey, secret []byte) ([]byte, error) {
 	b := txscript.NewScriptBuilder()
 	b.AddData(sig)
 	b.AddData(pubkey)
-	b.AddData(secret)
+	if len(secret) == 1 && secret[0] == 0x00 {
+		// btcd's AddData/AddFullData turn []byte{0} into OP_0, which pushes an
+		// empty slice rather than 0x00. Emit OP_DATA_1 0x00 directly, which is
+		// the minimal push for []byte{0x00} under StandardVerifyFlags.
+		b.AddOps([]byte{txscript.OP_DATA_1, 0x00})
+	} else {
+		b.AddData(secret)
+	}
 	b.AddInt64(1)
 	b.AddData(contract)
 	return b.Script()
@@ -347,18 +357,26 @@ func RefundSigScript(contract, sig, pubkey []byte) ([]byte, error) {
 	return b.Script()
 }
 
-// ExtractSecret scans every input's signature script for a data push that
-// hashes to secretHash. This recovers the secret from the counterparty's
-// on-chain redeem regardless of how they built their spending transaction.
+// ExtractSecret scans every input's signature script for a push that hashes to
+// secretHash. This recovers the secret from the counterparty's on-chain redeem
+// regardless of how they built their spending transaction, including 1-byte
+// secrets pushed minimally via OP_1..OP_16 or OP_1NEGATE (which
+// txscript.PushedData skips).
 func ExtractSecret(sigScripts [][]byte, secretHash []byte) ([]byte, error) {
 	for _, ss := range sigScripts {
-		pushes, err := txscript.PushedData(ss)
-		if err != nil {
-			continue
-		}
-		for _, push := range pushes {
+		tk := txscript.MakeScriptTokenizer(0, ss)
+		for tk.Next() {
+			var push []byte
+			switch op := tk.Opcode(); {
+			case op == txscript.OP_1NEGATE:
+				push = []byte{0x81}
+			case op >= txscript.OP_1 && op <= txscript.OP_16:
+				push = []byte{byte(op - txscript.OP_1 + 1)}
+			default:
+				push = tk.Data()
+			}
 			if len(push) > 0 && len(push) <= SecretSize && bytes.Equal(SHA256(push), secretHash) {
-				return push, nil
+				return bytes.Clone(push), nil
 			}
 		}
 	}

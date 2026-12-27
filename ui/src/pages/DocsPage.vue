@@ -468,7 +468,7 @@ const linkClass = 'text-primary underline-offset-4 hover:underline'
         <div class="grid gap-2 rounded-lg border border-border p-4 text-sm">
           <h3 class="text-sm font-semibold">The arithmetic</h3>
           <p class="text-muted-foreground">
-            Unlocking is about <span class="font-mono text-xs">323 vB</span> — bigger than an
+            Unlocking is about <span class="font-mono text-xs">324 vB</span> — bigger than an
             ordinary send, because the contract script and the 32-byte preimage travel inside it.
             Below the <span class="font-mono text-xs">546 sat</span> dust limit no node will relay
             the output, on either branch, so a contract under that line cannot be emptied by

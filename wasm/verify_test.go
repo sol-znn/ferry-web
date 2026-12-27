@@ -763,3 +763,53 @@ func TestOfferZenonFieldsAreValidatedAtDecode(t *testing.T) {
 		}
 	}
 }
+
+// Participant's own Zenon HTLC (where the initiator unlocks and the preimage
+// arrives on Zenon) must reject keyMaxSize > 32 (such as znn-cli's hardcoded
+// 255), while an initiator-created HTLC remains valid above 32.
+func TestVerifyRejectsOversizedKeyMaxSizeOnParticipantOwnHtlc(t *testing.T) {
+	c := &znn.Client{}
+	_, hash, _ := NewSecret()
+	hashB64 := base64.StdEncoding.EncodeToString(hash)
+	entry := &znn.HtlcInfo{
+		HashLocked: f03Attacker, TimeLocked: f03Mine,
+		TokenStandard: znn.ZnnTokenStandard, Amount: "1000000000",
+		HashType: znn.HashTypeSHA256, KeyMaxSize: 255, HashLock: hashB64,
+	}
+
+	// Participant's own HTLC (LegReceive, RoleParticipant -> SecretArrivesOnZenon):
+	partSw := &Swap{
+		Role: RoleParticipant, Leg: LegReceive, SecretHash: hash,
+		Zenon: ZenonLeg{SelfAddress: f03Mine, PeerAddress: f03Attacker, AmountDisplay: "10"},
+	}
+	wantPart := zenonVerifyParams(partSw)
+	if wantPart.MaxKeyMaxSize != SecretSize {
+		t.Fatalf("MaxKeyMaxSize = %d, want %d", wantPart.MaxKeyMaxSize, SecretSize)
+	}
+	if err := c.Verify(entry, wantPart); err == nil || !strings.Contains(err.Error(), "keyMaxSize is 255") {
+		t.Fatalf("participant Verify accepted keyMaxSize=255: %v", err)
+	}
+
+	// Same entry at keyMaxSize=32 passes.
+	entry32 := *entry
+	entry32.KeyMaxSize = 32
+	if err := c.Verify(&entry32, wantPart); err != nil {
+		t.Fatalf("participant Verify rejected keyMaxSize=32: %v", err)
+	}
+
+	// Initiator-created HTLC (participant sends BTC, unlocks initiator's HTLC):
+	// keyMaxSize=255 is safe because Bitcoin's OP_SIZE < 33 caps the secret.
+	sendPartSw := &Swap{
+		Role: RoleParticipant, Leg: LegSend, SecretHash: hash,
+		Zenon: ZenonLeg{SelfAddress: f03Mine, PeerAddress: f03Attacker, AmountDisplay: "10"},
+	}
+	initEntry := *entry
+	initEntry.HashLocked, initEntry.TimeLocked = f03Mine, f03Attacker
+	wantInit := zenonVerifyParams(sendPartSw)
+	if wantInit.MaxKeyMaxSize != 0 {
+		t.Fatalf("initiator-created HTLC should not cap MaxKeyMaxSize, got %d", wantInit.MaxKeyMaxSize)
+	}
+	if err := c.Verify(&initEntry, wantInit); err != nil {
+		t.Fatalf("Verify rejected initiator-created HTLC with keyMaxSize=255: %v", err)
+	}
+}
