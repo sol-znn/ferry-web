@@ -294,6 +294,10 @@ func (c *Client) preimageFromContract(ctx context.Context, payee string, secretH
 	payee = strings.TrimSpace(payee)
 	scanned := 0
 	truncated := false
+	var (
+		firstLookupErr error
+		lookupErrors   int
+	)
 	for page := range maxPages {
 		list, err := c.AccountBlocksByPage(ctx, HtlcContractAddress, page, pageSize)
 		if err != nil {
@@ -318,9 +322,20 @@ func (c *Client) preimageFromContract(ctx context.Context, payee string, secretH
 				continue
 			}
 			caller, err := c.GetAccountBlockByHash(ctx, b.FromBlockHash)
-			if err != nil || caller == nil {
+			if err != nil {
 				// One candidate that cannot be read is not a reason to stop
-				// looking at the others.
+				// looking at the others, but remember real transport/RPC
+				// failures so we do not misreport a failed scan as
+				// ErrPreimageNotFound.
+				if !errors.Is(err, ErrNoResult) {
+					lookupErrors++
+					if firstLookupErr == nil {
+						firstLookupErr = err
+					}
+				}
+				continue
+			}
+			if caller == nil {
 				continue
 			}
 			if secret := searchBlock(caller, secretHash); secret != nil {
@@ -337,6 +352,10 @@ func (c *Client) preimageFromContract(ctx context.Context, payee string, secretH
 	if truncated {
 		return nil, fmt.Errorf("%w: searched the newest %d HTLC contract blocks without finding "+
 			"the unlock or reaching the start of the swap", ErrPreimageSearchTruncated, scanned)
+	}
+	if firstLookupErr != nil {
+		return nil, fmt.Errorf("could not inspect %d candidate unlock block(s) on the HTLC contract "+
+			"(first error: %w)", lookupErrors, firstLookupErr)
 	}
 	if payee == "" {
 		return nil, fmt.Errorf("%w: no call to the HTLC contract in the %d searched blocks reveals a "+

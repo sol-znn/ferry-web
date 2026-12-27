@@ -771,12 +771,16 @@ func TestOfferZenonFieldsAreValidatedAtDecode(t *testing.T) {
 func TestPreimageAnchorValidationCacheAndTruncation(t *testing.T) {
 	secret, hash, _ := NewSecret()
 	const (
-		realHtlcID  = "1111111111111111111111111111111111111111111111111111111111111111"
-		fakeHtlcID  = "2222222222222222222222222222222222222222222222222222222222222222"
-		unlockTx    = "3333333333333333333333333333333333333333333333333333333333333333"
+		realHtlcID      = "1111111111111111111111111111111111111111111111111111111111111111"
+		fakeHtlcID      = "2222222222222222222222222222222222222222222222222222222222222222"
+		unlockTx        = "3333333333333333333333333333333333333333333333333333333333333333"
+		wrongHashSelfID = "4444444444444444444444444444444444444444444444444444444444444444"
+		newerSelfHtlcID = "5555555555555555555555555555555555555555555555555555555555555555"
+		unconfirmedHtlc = "6666666666666666666666666666666666666666666666666666666666666666"
 	)
 
 	createData := append([]byte{0x1a, 0x2b, 0x3c, 0x4d}, append(make([]byte, 96), hash...)...)
+	wrongHashData := append([]byte{0x1a, 0x2b, 0x3c, 0x4d}, append(make([]byte, 96), bytes.Repeat([]byte{0xee}, 32)...)...)
 	unlockPayload, err := znn.PackUnlock(bytes.Repeat([]byte{0x11}, 32), secret)
 	if err != nil {
 		t.Fatalf("PackUnlock: %v", err)
@@ -809,6 +813,7 @@ func TestPreimageAnchorValidationCacheAndTruncation(t *testing.T) {
 
 	var hideUnlock bool
 	var forceRPCError bool
+	var forceByHashRPCError bool
 	var extraBlocks int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -851,7 +856,42 @@ func TestPreimageAnchorValidationCacheAndTruncation(t *testing.T) {
 						MomentumTimestamp int64  `json:"momentumTimestamp"`
 					}{MomentumHeight: 99, MomentumTimestamp: 5000},
 				})
+			case wrongHashSelfID:
+				// Sent by SelfAddress to HTLC contract, but with a DIFFERENT hash:
+				// must be rejected as an anchor.
+				reply(&znn.AccountBlock{
+					Hash: wrongHashSelfID, Address: f03Mine, ToAddress: znn.HtlcContractAddress,
+					Data: base64.StdEncoding.EncodeToString(wrongHashData),
+					ConfirmationDetail: &struct {
+						MomentumHeight    uint64 `json:"momentumHeight"`
+						MomentumTimestamp int64  `json:"momentumTimestamp"`
+					}{MomentumHeight: 99, MomentumTimestamp: 5000},
+				})
+			case newerSelfHtlcID:
+				// A second valid create from SelfAddress at a later timestamp:
+				// must never move an already-validated earlier anchor forward.
+				reply(&znn.AccountBlock{
+					Hash: newerSelfHtlcID, Address: f03Mine, ToAddress: znn.HtlcContractAddress,
+					Data: base64.StdEncoding.EncodeToString(createData),
+					ConfirmationDetail: &struct {
+						MomentumHeight    uint64 `json:"momentumHeight"`
+						MomentumTimestamp int64  `json:"momentumTimestamp"`
+					}{MomentumHeight: 99, MomentumTimestamp: 5000},
+				})
+			case unconfirmedHtlc:
+				reply(&znn.AccountBlock{
+					Hash: unconfirmedHtlc, Address: f03Mine, ToAddress: znn.HtlcContractAddress,
+					Data: base64.StdEncoding.EncodeToString(createData),
+				})
 			case unlockTx:
+				if forceByHashRPCError {
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"jsonrpc": "2.0", "id": req.ID,
+						"error": map[string]any{"code": -32000, "message": "rate limited"},
+					})
+					return
+				}
 				if hideUnlock {
 					reply(nil)
 					return
@@ -956,16 +996,33 @@ func TestPreimageAnchorValidationCacheAndTruncation(t *testing.T) {
 	c2, _ := BuildContract(refundKey.PKH, sw2.Key.PKH, time.Now().Add(48*time.Hour).Unix(), hash)
 	_, _ = m2.AuditContract(sw2.ID, hex.EncodeToString(c2))
 	l2, _ := m2.Store.Load(sw2.ID)
-	// First run unanchored (HtlcID empty): must NOT consume truncatedPreimageNote.
+	// First run unanchored with an unconfirmed HTLC id: must log
+	// unanchoredPreimageTruncatedNote and NOT consume truncatedPreimageNote.
+	l2.Zenon.HtlcID = unconfirmedHtlc
+	_ = m2.Store.Save(l2)
 	l2, err = m2.Refresh(t.Context(), sw2.ID)
 	if err != nil {
 		t.Fatalf("unanchored Refresh: %v", err)
 	}
+	if !loggedOnce(l2, unanchoredPreimageTruncatedNote) {
+		t.Fatal("unanchored Refresh with HtlcID did not log unanchoredPreimageTruncatedNote")
+	}
 	if loggedOnce(l2, truncatedPreimageNote) {
 		t.Fatal("unanchored Refresh prematurely logged anchored truncatedPreimageNote")
 	}
-	// Now set realHtlcID and verify VerifyZenon surfaces truncation.
-	if _, _, verr := m2.VerifyZenon(t.Context(), sw2.ID, realHtlcID); verr == nil || !strings.Contains(verr.Error(), "page limit") {
+	// Verify that a self-sent block with the WRONG hash is rejected as anchor.
+	if ts := m2.htlcCreateMomentumTimeFor(t.Context(), l2, wrongHashSelfID, false); ts != 0 {
+		t.Fatalf("self-sent wrong-hash block accepted as anchor: ts=%d", ts)
+	}
+	// Verify that VerifyZenon on an unanchored HTLC reports truncation without
+	// claiming "before reaching the HTLC's creation time".
+	if _, _, verr := m2.VerifyZenon(t.Context(), sw2.ID, unconfirmedHtlc); verr == nil ||
+		!strings.Contains(verr.Error(), "without confirming whether it was unlocked") {
+		t.Fatalf("unanchored VerifyZenon truncation wording wrong: %v", verr)
+	}
+	// Now set realHtlcID and verify VerifyZenon surfaces anchored truncation.
+	if _, _, verr := m2.VerifyZenon(t.Context(), sw2.ID, realHtlcID); verr == nil ||
+		!strings.Contains(verr.Error(), "before reaching the HTLC's creation time") {
 		t.Fatalf("VerifyZenon dropped truncation error: %v", verr)
 	}
 	// Anchored Refresh must cache realHtlcID's anchor and log truncatedPreimageNote.
@@ -981,8 +1038,20 @@ func TestPreimageAnchorValidationCacheAndTruncation(t *testing.T) {
 	if !loggedOnce(l2, truncatedPreimageNote) {
 		t.Fatal("anchored Refresh did not log truncatedPreimageNote")
 	}
+	// Switching HtlcID to a newer valid self-sent create must NOT move the
+	// already-validated earlier anchor forward; switching from newer to older
+	// must move it earlier.
+	if ts := m2.htlcCreateMomentumTimeFor(t.Context(), l2, newerSelfHtlcID, true); ts != 1000 {
+		t.Fatalf("newer self-sent HTLC moved anchor forward to %d, want 1000", ts)
+	}
+	l2.Zenon.CreatedAtMomentum = 5000
+	l2.Zenon.CreatedAtMomentumHtlcID = newerSelfHtlcID
+	if ts := m2.htlcCreateMomentumTimeFor(t.Context(), l2, realHtlcID, true); ts != 1000 || l2.Zenon.CreatedAtMomentumHtlcID != realHtlcID {
+		t.Fatalf("changed HtlcID did not update cache to earlier anchor: ts=%d id=%q", ts, l2.Zenon.CreatedAtMomentumHtlcID)
+	}
 
-	// 3. RPC errors during Refresh must NOT be logged as noPreimageYetNote.
+	// 3. RPC errors during Refresh must NOT be logged as noPreimageYetNote, and
+	// repeated RPC errors must NOT append a log line on every refresh.
 	extraBlocks = 0
 	forceRPCError = true
 	m3 := newManager(t, &stubBackend{feeRate: 2})
@@ -1000,5 +1069,39 @@ func TestPreimageAnchorValidationCacheAndTruncation(t *testing.T) {
 	}
 	if loggedOnce(l3, noPreimageYetNote) {
 		t.Fatal("RPC error was misreported as normal noPreimageYetNote")
+	}
+	eventsAfterFirst := len(l3.Events)
+	for i := range 5 {
+		l3, err = m3.Refresh(t.Context(), sw3.ID)
+		if err != nil {
+			t.Fatalf("repeat Refresh %d on RPC error: %v", i, err)
+		}
+	}
+	if len(l3.Events) != eventsAfterFirst {
+		t.Fatalf("repeated RPC errors grew event log from %d to %d lines", eventsAfterFirst, len(l3.Events))
+	}
+
+	// 4. Failed candidate GetAccountBlockByHash lookups during preimageFromContract
+	// must NOT be reported as ErrPreimageNotFound / noPreimageYetNote.
+	forceRPCError = false
+	forceByHashRPCError = true
+	m4 := newManager(t, &stubBackend{feeRate: 2})
+	m4.Znn = m.Znn
+	sw4, _ := m4.Create(CreateParams{
+		Role: RoleParticipant, Leg: LegReceive, AmountSats: 400_000,
+		DestAddr: regtestDest, SecretHashHex: hex.EncodeToString(hash),
+		ZenonSelfAddress: f03Mine, ZenonPeerAddress: f03Attacker, ZenonAmount: "10",
+	})
+	c4, _ := BuildContract(refundKey.PKH, sw4.Key.PKH, time.Now().Add(48*time.Hour).Unix(), hash)
+	_, _ = m4.AuditContract(sw4.ID, hex.EncodeToString(c4))
+	l4, err := m4.Refresh(t.Context(), sw4.ID)
+	if err != nil {
+		t.Fatalf("Refresh on by-hash RPC error: %v", err)
+	}
+	if loggedOnce(l4, noPreimageYetNote) {
+		t.Fatal("failed candidate GetAccountBlockByHash lookup was misreported as noPreimageYetNote")
+	}
+	if !loggedOnceWithPrefix(l4, preimageSearchErrorPrefix) {
+		t.Fatalf("failed candidate lookup did not log search error: %+v", l4.Events)
 	}
 }

@@ -176,6 +176,15 @@ func loggedOnce(sw *Swap, msg string) bool {
 	return false
 }
 
+func loggedOnceWithPrefix(sw *Swap, prefix string) bool {
+	for i := range sw.Events {
+		if strings.HasPrefix(sw.Events[i].Message, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // Create starts a new swap and persists it.
 func (m *Manager) Create(p CreateParams) (*Swap, error) {
 	if p.Role != RoleInitiator && p.Role != RoleParticipant {
@@ -726,8 +735,8 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*Swap, error) {
 				// the normal state of the swap, not news.
 				sw.log("%s", noPreimageYetNote)
 			}
-		} else {
-			sw.log("could not search Zenon for the counterparty's unlock: %v", ferr)
+		} else if !loggedOnceWithPrefix(sw, preimageSearchErrorPrefix) {
+			sw.log("%s%v", preimageSearchErrorPrefix, ferr)
 		}
 	}
 
@@ -760,17 +769,22 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*Swap, error) {
 // id yet, or an unconfirmed/unverified id), use a smaller budget so a busy
 // contract cannot stall Refresh (especially when no payee filter is known).
 const (
-	preimageSearchPages            = 40
-	unanchoredPreimageSearchPages  = 10
-	unanchoredNoPayeeSearchPages   = 4
-	preimageSearchPageSize         = 50
+	preimageSearchPages           = 40
+	anchoredNoPayeeSearchPages    = 8
+	unanchoredPreimageSearchPages = 10
+	unanchoredNoPayeeSearchPages  = 4
+	preimageSearchPageSize        = 50
 )
 
 func preimageSearchPagesFor(since int64, payee string) int {
+	hasPayee := strings.TrimSpace(payee) != ""
 	if since > 0 {
+		if !hasPayee {
+			return anchoredNoPayeeSearchPages
+		}
 		return preimageSearchPages
 	}
-	if strings.TrimSpace(payee) == "" {
+	if !hasPayee {
 		return unanchoredNoPayeeSearchPages
 	}
 	return unanchoredPreimageSearchPages
@@ -811,12 +825,22 @@ func (m *Manager) htlcCreateMomentumTimeFor(ctx context.Context, sw *Swap, htlcI
 	if b.ConfirmationDetail == nil || b.ConfirmationDetail.MomentumTimestamp <= 0 {
 		return 0
 	}
+	ts := b.ConfirmationDetail.MomentumTimestamp
+	// Never let a second valid create from SelfAddress move an already
+	// validated anchor forward and hide an earlier unlock.
+	if sw.Zenon.CreatedAtMomentum > 0 && sw.Zenon.CreatedAtMomentum < ts {
+		ts = sw.Zenon.CreatedAtMomentum
+	}
 	if cache {
-		sw.Zenon.CreatedAtMomentum = b.ConfirmationDetail.MomentumTimestamp
+		sw.Zenon.CreatedAtMomentum = ts
 		sw.Zenon.CreatedAtMomentumHtlcID = htlcID
 	}
-	return b.ConfirmationDetail.MomentumTimestamp
+	return ts
 }
+
+// preimageSearchErrorPrefix marks a Zenon preimage-search transport/RPC error
+// so Refresh logs it once rather than appending a new event on every poll.
+const preimageSearchErrorPrefix = "could not search Zenon for the counterparty's unlock: "
 
 // noPreimageYetNote is logged once, because before the counterparty unlocks,
 // not finding a preimage is the swap working normally rather than a problem.
@@ -1600,9 +1624,13 @@ func (m *Manager) VerifyZenon(ctx context.Context, id, htlcID string) (*Swap, *z
 					return sw, nil, fmt.Errorf("%s The preimage has been recovered and saved to "+
 						"this swap -- you can redeem the Bitcoin contract now.", fate.Explanation)
 				} else if errors.Is(ferr, znn.ErrPreimageSearchTruncated) {
+					where := "without confirming whether it was unlocked"
+					if since > 0 {
+						where = "before reaching the HTLC's creation time"
+					}
 					return nil, nil, fmt.Errorf("%w. %s Automatic preimage search hit its page limit "+
-						"before reaching the HTLC's creation time (%v); inspect the HTLC on a Zenon "+
-						"explorer and paste the preimage by hand.", err, fate.Explanation, ferr)
+						"%s (%v); inspect the HTLC on a Zenon explorer and paste the preimage by hand.",
+						err, fate.Explanation, where, ferr)
 				}
 			}
 		}
