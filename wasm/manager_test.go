@@ -3307,4 +3307,115 @@ func TestPR8Round3Regressions(t *testing.T) {
 			t.Fatalf("minBumpRate(1e18) = %v, want %v", got, maxFeeRate)
 		}
 	})
+
+	// S1 + N4: an initiator redeem seen only on chain (e.g. timed-out broadcast
+	// reply or Recover page) sets SecretPublished in absorbSpend so a competing
+	// refund can still be fought and short funding is no longer held.
+	t.Run("chain_observed_initiator_redeem_marks_secret_published", func(t *testing.T) {
+		refundKey, redeemKey := mustKey(t), mustKey(t)
+		secret, hash, _ := NewSecret()
+		lockPast := time.Now().Add(-10 * time.Minute).Unix()
+		contract, _ := BuildContract(refundKey.PKH, redeemKey.PKH, lockPast, hash)
+		addr, _ := ContractAddress(contract, params)
+		pk, _ := contractPkScript(contract, params)
+		fh, ft := fundingTxPaying(t, pk, 400_000)
+		f := FundingOutput{TxID: ft, Value: 400_000, Confirmed: true, PkScriptHex: hex.EncodeToString(pk)}
+		// External redeem (app never recorded RedeemTx / SecretPublished).
+		extRed, err := BuildRedeem(contract, f, redeemKey, secret, regtestDest, 2, params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		compRef, err := BuildRefund(contract, f, refundKey, regtestDest, 10, params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := &stubBackend{
+			feeRate:  15,
+			outspend: chain.Outspend{Spent: true, TxID: extRed.TxID},
+			rawTx:    map[string]string{ft: fh, extRed.TxID: extRed.RawHex, compRef.TxID: compRef.RawHex},
+		}
+		m := newManager(t, b)
+		sw := &Swap{
+			ID: "ee00000000000012", Network: "regtest", Role: RoleInitiator, Leg: LegReceive,
+			State: StateFunded, Key: redeemKey, CounterpartyPKH: refundKey.PKH,
+			Secret: secret, SecretHash: hash, AmountSats: 400_000, Contract: contract,
+			ContractAddr: addr.String(), DestAddr: regtestDest, LockTime: lockPast, Funding: &f,
+		}
+		_ = m.Store.Save(sw)
+
+		// Poll 1: Refresh sees the external unconfirmed redeem -> marks SecretPublished.
+		got, err := m.Refresh(t.Context(), sw.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !got.SecretPublished || got.State != StateRedeemed || !got.SpendPending {
+			t.Fatalf("chain-observed redeem did not set SecretPublished: %+v", got)
+		}
+		// Poll 2: counterparty replaces redeem with an unconfirmed refund.
+		b.outspend = chain.Outspend{Spent: true, TxID: compRef.TxID}
+		got, err = m.Refresh(t.Context(), sw.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !got.SecretPublished || got.State != StateRefunded || !got.SpendPending {
+			t.Fatalf("unexpected state after competing refund: %+v", got)
+		}
+		// Initiator MUST be allowed to fight the pending refund at 50 sat/vB.
+		if _, err := m.RedeemAt(t.Context(), sw.ID, "", 50); err != nil {
+			t.Fatalf("initiator could not fight refund after chain-observed redeem: %v", err)
+		}
+		// N4: once SecretPublished is true, short funding no longer holds redeem.
+		got.AmountSats = 800_000
+		if got.RedeemHeldForShortFunding() {
+			t.Fatal("RedeemHeldForShortFunding stayed true after SecretPublished")
+		}
+	})
+
+	// S2: when a participant's redeem of a short 5k output drops from the mempool,
+	// keeping RedeemTx must NOT prevent Refresh from adopting a later full 400k output.
+	t.Run("dropped_short_redeem_still_adopts_full_funding", func(t *testing.T) {
+		refundKey, redeemKey := mustKey(t), mustKey(t)
+		secret, hash, _ := NewSecret()
+		lock := time.Now().Add(24 * time.Hour).Unix()
+		contract, _ := BuildContract(refundKey.PKH, redeemKey.PKH, lock, hash)
+		addr, _ := ContractAddress(contract, params)
+		pk, _ := contractPkScript(contract, params)
+		shHex, shTx := fundingTxPaying(t, pk, 5_000)
+		fullHex, fullTx := fundingTxPaying(t, pk, 400_000)
+		conf := chain.Status{Confirmed: true, BlockHeight: 100}
+		b := &stubBackend{
+			feeRate: 2,
+			utxos: []chain.UTXO{
+				{TxID: shTx, Vout: 0, Value: 5_000, Status: conf},
+			},
+			rawTx: map[string]string{shTx: shHex, fullTx: fullHex},
+		}
+		m := newManager(t, b)
+		sw := &Swap{
+			ID: "ee00000000000013", Network: "regtest", Role: RoleParticipant, Leg: LegReceive,
+			State: StateFunded, Key: redeemKey, CounterpartyPKH: refundKey.PKH,
+			Secret: secret, SecretHash: hash, AmountSats: 400_000, Contract: contract,
+			ContractAddr: addr.String(), DestAddr: regtestDest, LockTime: lock,
+			Funding: &FundingOutput{TxID: shTx, Value: 5_000, Confirmed: true, PkScriptHex: hex.EncodeToString(pk)},
+		}
+		_ = m.Store.Save(sw)
+
+		// Participant redeems the 5k output; redeem then drops from mempool.
+		if _, err := m.RedeemAt(t.Context(), sw.ID, "", 0); err != nil {
+			t.Fatal(err)
+		}
+		b.outspend = chain.Outspend{Spent: false}
+		if _, err := m.Refresh(t.Context(), sw.ID); err != nil {
+			t.Fatal(err)
+		}
+		// Full 400k funding now arrives at the contract address.
+		b.utxos = append(b.utxos, chain.UTXO{TxID: fullTx, Vout: 0, Value: 400_000, Status: conf})
+		got, err := m.Refresh(t.Context(), sw.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Funding == nil || got.Funding.TxID != fullTx || got.Funding.Value != 400_000 {
+			t.Fatalf("Refresh did not adopt full 400k funding after short redeem dropped: funding=%+v", got.Funding)
+		}
+	})
 }

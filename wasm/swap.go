@@ -428,7 +428,7 @@ func (s *Swap) FundingShort() bool {
 // payment whose size the counterparty chose. Auto Mode reaches the same line
 // and stops there.
 func (s *Swap) RedeemHeldForShortFunding() bool {
-	return s.FundingShort() && s.RedeemRevealsSecret()
+	return s.FundingShort() && s.RedeemRevealsSecret() && !s.SecretPublished
 }
 
 // commitConfirmations is how deep the counterparty's Bitcoin funding has to be

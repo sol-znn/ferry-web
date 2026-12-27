@@ -385,7 +385,8 @@ func TestFundingIsOpen(t *testing.T) {
 		{"confirmed full funding", &Swap{AmountSats: 400_000, Funding: fullConf, State: StateFunded}, false},
 		{"already redeemed", &Swap{AmountSats: 400_000, Funding: dust, State: StateRedeemed}, false},
 		{"already refunded", &Swap{AmountSats: 400_000, Funding: dust, State: StateRefunded}, false},
-		{"redeem broadcast over confirmed funding", &Swap{AmountSats: 400_000, Funding: dust, RedeemTx: &SpendResult{}}, false},
+		{"redeem broadcast over confirmed funding", &Swap{AmountSats: 400_000, Funding: dust, State: StateRedeemed, SpendPending: true, RedeemTx: &SpendResult{}}, false},
+		{"dropped redeem over confirmed short funding reopens scan", &Swap{AmountSats: 400_000, Funding: dust, State: StateFunded, RedeemTx: &SpendResult{}}, true},
 		{"pending redeem over unconfirmed funding stays open", &Swap{AmountSats: 400_000, Funding: fullUnconf, State: StateRedeemed, SpendPending: true, RedeemTx: &SpendResult{}}, true},
 	}
 	for _, c := range cases {

@@ -937,7 +937,7 @@ func fundingIsOpen(sw *Swap) bool {
 	if (sw.State == StateRedeemed || sw.State == StateRefunded) && !sw.SpendPending {
 		return false
 	}
-	if sw.RedeemTx != nil && sw.Funding != nil && sw.Funding.Confirmed {
+	if sw.RedeemTx != nil && sw.State == StateRedeemed && sw.Funding != nil && sw.Funding.Confirmed {
 		return false
 	}
 	return sw.Funding == nil || sw.Funding.Value < sw.AmountSats || !sw.Funding.Confirmed
@@ -1068,6 +1068,7 @@ func (m *Manager) scanContractForSpentFunding(ctx context.Context, sw *Swap, bac
 					continue
 				}
 				if secret, serr := ExtractSecret([][]byte{sigBytes}, sw.SecretHash); serr == nil {
+					sw.SecretPublished = true
 					if len(sw.Secret) == 0 {
 						sw.Secret = secret
 						sw.log("SECRET LEARNED from %s: %s -- use it to claim the Zenon leg before that HTLC expires",
@@ -1192,6 +1193,7 @@ func (m *Manager) scanContractForSpentFunding(ctx context.Context, sw *Swap, bac
 					continue
 				}
 				if secret, serr := ExtractSecret([][]byte{in.SignatureScript}, sw.SecretHash); serr == nil {
+					sw.SecretPublished = true
 					if len(sw.Secret) == 0 {
 						sw.Secret = secret
 						sw.log("SECRET LEARNED from %s: %s -- use it to claim the Zenon leg before that HTLC expires",
@@ -1219,6 +1221,7 @@ func (m *Manager) scanContractForSpentFunding(ctx context.Context, sw *Swap, bac
 				BlockHeight: c.Status.BlockHeight,
 			}
 			sw.RefundTx = nil
+			sw.RedeemTx = nil
 			sw.State = StateFunded
 			sw.log("already-spent funding with matching preimage seen at contract address: "+
 				"%s:%d for %d sat (confirmed=%v)",
@@ -1317,12 +1320,18 @@ func (m *Manager) absorbSpend(ctx context.Context, sw *Swap, txid string, backen
 
 	// Extract any matching preimage BEFORE checking script validity: a value
 	// whose SHA-256 equals SecretHash proves itself cryptographically and must
-	// never be thrown away even if script policy flags disagree.
+	// never be thrown away even if script policy flags disagree. Any on-chain
+	// redeem carrying the preimage also marks SecretPublished so an initiator
+	// whose broadcast reply timed out (or who redeemed from Recover) can still
+	// fight a competing refund if the redeem is later replaced.
 	secret, secretErr := ExtractSecret([][]byte{tx.TxIn[spendIdx].SignatureScript}, sw.SecretHash)
-	if secretErr == nil && len(sw.Secret) == 0 {
-		sw.Secret = secret
-		sw.log("SECRET LEARNED from %s: %s -- use it to claim the Zenon leg before that HTLC expires",
-			txid, hex.EncodeToString(secret))
+	if secretErr == nil {
+		sw.SecretPublished = true
+		if len(sw.Secret) == 0 {
+			sw.Secret = secret
+			sw.log("SECRET LEARNED from %s: %s -- use it to claim the Zenon leg before that HTLC expires",
+				txid, hex.EncodeToString(secret))
+		}
 	}
 
 	params, err := sw.Params()
