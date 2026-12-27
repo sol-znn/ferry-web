@@ -122,6 +122,13 @@ type swapView struct {
 	// planCreate's refusal are one rule.
 	FundingCommitted     bool   `json:"fundingCommitted"`
 	FundingCommitBlocker string `json:"fundingCommitBlocker,omitempty"`
+	// BtcFundingBlocker and BtcFundingBlockerReason say why this side must not
+	// pay its send-leg Bitcoin contract yet (missing/unverified/expired Zenon
+	// HTLC when Bitcoin is the participant's leg, or the contract's own
+	// locktime is past or too close). Derived in Go (Swap.BtcFundingBlockerAt)
+	// so the card, progress text, Auto Mode, and btcFundingCheck share one rule.
+	BtcFundingBlocker       string `json:"btcFundingBlocker,omitempty"`
+	BtcFundingBlockerReason string `json:"btcFundingBlockerReason,omitempty"`
 	// MissingZenonTerms are the terms of the Zenon leg this swap never recorded
 	// and so cannot verify an HTLC against -- the card's form is built from
 	// this rather than from its own reading of the fields, so it and the
@@ -198,6 +205,10 @@ func view(sw *Swap) *swapView {
 		Events:                    sw.Events,
 		FundingBound:              sw.FundingBound(),
 	}
+	if reason, detail := sw.BtcFundingBlockerAt(time.Now()); reason != "" {
+		v.BtcFundingBlockerReason = reason
+		v.BtcFundingBlocker = detail
+	}
 	if len(sw.Contract) > 0 {
 		v.ContractHex = hex.EncodeToString(sw.Contract)
 	}
@@ -254,6 +265,62 @@ func handleFundingCheck(ctx context.Context, a *API, body []byte) (any, error) {
 		return nil, err
 	}
 	return map[string]any{"ok": true, "waits": sw.ZenonCreateWaitsOnBtc()}, nil
+}
+
+// handleBtcFundingCheck is the sign-time gate immediately before sending BTC
+// to a send-leg contract. It enforces Swap.BtcFundingBlockerAt live, and when
+// Bitcoin is the participant's leg (!BitcoinLegIsInitiators) it re-reads and
+// re-verifies the initiator's Zenon HTLC against the configured Zenon node so
+// a stale stored verdict cannot authorize funding an expired or reclaimed HTLC.
+func handleBtcFundingCheck(ctx context.Context, a *API, body []byte) (any, error) {
+	var req fundingCheckReq
+	mgr, err := withManager(a, body, &req, func(r *fundingCheckReq) Settings { return r.Settings })
+	if err != nil {
+		return nil, err
+	}
+	sw, err := a.Store.Load(req.ID)
+	if err != nil {
+		return nil, err
+	}
+	if sw.Leg != LegSend {
+		return nil, errors.New("only the sending side funds the Bitcoin contract")
+	}
+	if sw.ContractAddr == "" {
+		return nil, errors.New("the Bitcoin contract has not been built yet")
+	}
+	if sw.Funding != nil {
+		return nil, errors.New("this contract is already funded")
+	}
+	if sw.Network != mgr.Network {
+		return nil, fmt.Errorf("this swap is on %s, but the app is set to %s", sw.Network, mgr.Network)
+	}
+	if _, blocker := sw.BtcFundingBlockerAt(time.Now()); blocker != "" {
+		return nil, fmt.Errorf("not funding Bitcoin: %s", blocker)
+	}
+	if !sw.BitcoinLegIsInitiators() {
+		verifiedSw, _, verr := mgr.VerifyZenon(ctx, sw.ID, sw.Zenon.HtlcID)
+		if verr != nil {
+			// If the HTLC is gone from the contract (e.g. reclaimed by the
+			// counterparty while the tab was closed), withdraw the stale stored
+			// verdict immediately so the card stops displaying the payment
+			// address too.
+			if verifiedSw == nil && strings.Contains(strings.ToLower(verr.Error()), "data non existent") {
+				sw.Zenon.Verified = false
+				sw.Zenon.VerifyPending = false
+				sw.Zenon.VerifyError = verr.Error()
+				sw.log("withdrew Zenon verification before funding: %v", verr)
+				_ = a.Store.Save(sw)
+			}
+			return nil, fmt.Errorf("not funding Bitcoin: live re-check of their Zenon HTLC failed: %w", verr)
+		}
+		if verifiedSw != nil {
+			sw = verifiedSw
+		}
+		if _, blocker := sw.BtcFundingBlockerAt(time.Now()); blocker != "" {
+			return nil, fmt.Errorf("not funding Bitcoin: %s", blocker)
+		}
+	}
+	return map[string]any{"ok": true, "swap": view(sw)}, nil
 }
 
 // ---------- the call table ----------
@@ -318,34 +385,35 @@ var routes map[string]handler
 
 func init() {
 	routes = map[string]handler{
-		"config":       handleConfig,
-		"list":         handleList,
-		"create":       handleCreate,
-		"get":          handleGet,
-		"counterparty": handleCounterparty,
-		"audit":        handleAudit,
-		"fundingSent":  handleFundingSent,
-		"refresh":      handleRefresh,
-		"redeem":       handleRedeem,
-		"refund":       handleRefund,
-		"zenon":        handleZenon,
-		"zenonFind":    handleZenonFind,
-		"walletSync":   handleWalletSync,
-		"walletBlock":  handleWalletBlock,
-		"walletSent":   handleWalletSent,
-		"fundingCheck": handleFundingCheck,
-		"secret":       handleSetSecret,
-		"zenonTerms":   handleZenonTerms,
-		"archive":      handleArchive,
-		"delete":       handleDelete,
-		"offer":        handleOffer,
-		"decodeOffer":  handleDecodeOffer,
-		"recovery":     handleRecovery,
-		"rebuild":      handleRebuild,
-		"estimate":     handleEstimate,
-		"sessionNew":   handleSessionNew,
-		"sessionSend":  handleSessionSend,
-		"sessionOpen":  handleSessionOpen,
+		"config":          handleConfig,
+		"list":            handleList,
+		"create":          handleCreate,
+		"get":             handleGet,
+		"counterparty":    handleCounterparty,
+		"audit":           handleAudit,
+		"fundingSent":     handleFundingSent,
+		"refresh":         handleRefresh,
+		"redeem":          handleRedeem,
+		"refund":          handleRefund,
+		"zenon":           handleZenon,
+		"zenonFind":       handleZenonFind,
+		"walletSync":      handleWalletSync,
+		"walletBlock":     handleWalletBlock,
+		"walletSent":      handleWalletSent,
+		"fundingCheck":    handleFundingCheck,
+		"btcFundingCheck": handleBtcFundingCheck,
+		"secret":          handleSetSecret,
+		"zenonTerms":      handleZenonTerms,
+		"archive":         handleArchive,
+		"delete":          handleDelete,
+		"offer":           handleOffer,
+		"decodeOffer":     handleDecodeOffer,
+		"recovery":        handleRecovery,
+		"rebuild":         handleRebuild,
+		"estimate":        handleEstimate,
+		"sessionNew":      handleSessionNew,
+		"sessionSend":     handleSessionSend,
+		"sessionOpen":     handleSessionOpen,
 
 		// The board. Everything here is about events rather than swaps: it
 		// signs what this browser publishes and verifies what strangers do.

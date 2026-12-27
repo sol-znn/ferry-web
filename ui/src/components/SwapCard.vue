@@ -41,7 +41,7 @@ import DataList from './DataList.vue'
 import DataRow from './DataRow.vue'
 import {api, download} from '@/core/api'
 import {btc, sats, stamp, tokenName, until} from '@/core/format'
-import {STAGES, nextStep, stage, waitingOnThem} from '@/core/progress'
+import {nextStep, stage, stagesFor, waitingOnThem} from '@/core/progress'
 import {cliNodeURL, znnCommands} from '@/core/zenon-commands'
 import {useSettings} from '@/core/composables/useSettings'
 import {useUnisat} from '@/core/composables/useUnisat'
@@ -259,7 +259,14 @@ const zenonLegPossible = computed(
  * refused, where the id may be the wrong one and the field is how the right one
  * gets in.
  */
-const needsVerify = computed(() => !props.swap.zenon?.verified && zenonLegPossible.value)
+const needsVerify = computed(
+  () =>
+    zenonLegPossible.value &&
+    (!props.swap.zenon?.verified ||
+      props.swap.btcFundingBlockerReason === 'zenon_expired' ||
+      props.swap.btcFundingBlockerReason === 'zenon_near_expiry' ||
+      props.swap.btcFundingBlockerReason === 'zenon_ordering'),
+)
 
 // Where the swap has got to, and whose move it is. A card that is waiting on
 // somebody else should not look like a card demanding something of you.
@@ -293,7 +300,22 @@ const trade = computed(() => {
 const needsPkh = computed(() => !props.swap.contractAddr && props.swap.leg === 'send')
 const needsAudit = computed(() => !props.swap.contractAddr && props.swap.leg === 'receive')
 const needsFunding = computed(
-  () => Boolean(props.swap.contractAddr) && props.swap.leg === 'send' && !props.swap.funding,
+  () =>
+    Boolean(props.swap.contractAddr) &&
+    props.swap.leg === 'send' &&
+    !props.swap.funding &&
+    props.swap.state !== 'redeemed' &&
+    props.swap.state !== 'refunded',
+)
+// Whether it is actually safe to display the payment address and fund Bitcoin.
+// Driven by Go (Swap.BtcFundingBlockerAt): blocks when the contract's timelock
+// is past or too close, and when Bitcoin is the participant's leg until the
+// initiator's Zenon HTLC exists, is verified, and has enough time remaining.
+const canFundBtc = computed(
+  () =>
+    needsFunding.value &&
+    !props.swap.btcFundingBlocker &&
+    (props.swap.btcLegIsInitiators || Boolean(props.swap.zenon?.verified)),
 )
 
 /**
@@ -676,6 +698,11 @@ async function fundWithWallet() {
   if (!props.swap.contractAddr) return
   busy.value = true
   try {
+    // Sign-time gate: checks the Bitcoin timelock live and, when Bitcoin is the
+    // participant's leg, re-reads and re-verifies the initiator's Zenon HTLC
+    // right now before opening UniSat so a stale stored verdict cannot fund an
+    // expired or reclaimed HTLC.
+    await api.btcFundingCheck(props.swap.id, settings.value)
     const txid = await wallet.send(props.swap.contractAddr, props.swap.amountSats)
     funding.value = txid
     fundAgain.value = false
@@ -700,6 +727,9 @@ async function fundWithWallet() {
     if (inSession.value) await session.nudge('paid the Bitcoin contract')
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
+    // A failed live re-verification in btcFundingCheck updates the stored swap
+    // record (clearing a stale verified flag); reload the card immediately.
+    emit('changed')
   } finally {
     busy.value = false
   }
@@ -740,22 +770,16 @@ const autoOn = computed(() => autoMode.isOn(props.swap.id))
 const autoHalted = computed(() => autoMode.reason(props.swap.id))
 
 /**
- * Whether autopilot may fund yet -- a question about who goes first.
+ * Whether autopilot (and the manual funding section) may fund yet.
  *
- * The initiator's leg has the longer timelock and must be locked first, because
- * the participant needs a window in which the initiator can no longer walk away
- * with both. Funding out of turn is not fatal -- the timelock still returns the
- * money -- but it means paying into a swap where the other side has committed
- * nothing, then waiting out a deadline to undo it.
- *
- * A person with the card in front of them generally waits; a driver has to be
- * told. So when this contract is the PARTICIPANT's leg, funding waits for the
- * initiator's Zenon HTLC to exist and to have passed verification against this
- * browser's own node.
+ * The initiator's leg has the longer timelock and MUST be locked and verified
+ * first: funding a participant Bitcoin contract before the initiator's Zenon
+ * HTLC exists and passes verification hands the initiator the Bitcoin
+ * immediately because they already hold the secret that opens the redeem
+ * branch. Driven by Go (Swap.BtcFundingBlockerAt), which also enforces the
+ * contract's own timelock margin and Zenon HTLC remaining life.
  */
-const autoMayFund = computed(
-  () => props.swap.btcLegIsInitiators || Boolean(props.swap.zenon?.verified),
-)
+const autoMayFund = computed(() => canFundBtc.value)
 
 /**
  * Take the outstanding step, if autopilot is armed and there is one to take.
@@ -870,7 +894,7 @@ async function downloadRecovery() {
         <span class="text-xs text-muted-foreground">{{ swap.role }}</span>
         <Address :address="swap.id" :start="6" :end="4" class="text-xs" />
       </div>
-      <StepBar :steps="STAGES" :current="at" :done="settled" />
+      <StepBar :steps="stagesFor(swap)" :current="at" :done="settled" />
     </CardHeader>
 
     <CardContent class="grid min-w-0 gap-4">
@@ -1222,9 +1246,42 @@ async function downloadRecovery() {
         />
       </Handoff>
 
-      <!-- Step: fund it -->
+      <!-- Step: fund it (withheld whenever Go reports btcFundingBlocker, unless
+           a payment was already broadcast earlier) -->
+      <Note
+        v-if="needsFunding && !canFundBtc && !fundingSent"
+        variant="warn"
+        :summary="
+          swap.btcFundingBlockerReason === 'btc_expired' ||
+          swap.btcFundingBlockerReason === 'btc_near_expiry'
+            ? 'Do not fund Bitcoin: this contract timelock is past or too close'
+            : swap.btcFundingBlockerReason === 'zenon_expired' ||
+                swap.btcFundingBlockerReason === 'zenon_near_expiry' ||
+                swap.btcFundingBlockerReason === 'zenon_ordering'
+              ? 'Do not fund Bitcoin: their Zenon HTLC is expired or out of order'
+              : 'Not funding Bitcoin yet: waiting for their verified Zenon HTLC'
+        "
+      >
+        <p>
+          {{
+            swap.btcFundingBlocker
+              ? swap.btcFundingBlocker.charAt(0).toUpperCase() + swap.btcFundingBlocker.slice(1)
+              : 'Do not pay this Bitcoin contract until the initiator’s Zenon HTLC has passed verification.'
+          }}.
+        </p>
+        <p
+          v-if="
+            swap.btcFundingBlockerReason === 'zenon_missing' ||
+            swap.btcFundingBlockerReason === 'zenon_unverified'
+          "
+          class="mt-2"
+        >
+          The payment address and send button appear &mdash; and Auto Mode funds &mdash; once their
+          Zenon HTLC is verified in the Zenon section below.
+        </p>
+      </Note>
       <section
-        v-if="needsFunding"
+        v-else-if="needsFunding"
         class="grid gap-3 rounded-lg border border-primary/50 bg-primary/5 p-3"
       >
         <h3 class="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm font-semibold">
@@ -1268,11 +1325,17 @@ async function downloadRecovery() {
                        Do not send a second payment."
               />
             </div>
-            <Button variant="ghost" size="sm" class="justify-self-start" @click="fundAgain = true">
+            <Button
+              v-if="canFundBtc"
+              variant="ghost"
+              size="sm"
+              class="justify-self-start"
+              @click="fundAgain = true"
+            >
               It never arrived — let me send again
             </Button>
           </template>
-          <template v-else>
+          <template v-else-if="canFundBtc">
             <p
               v-if="fundAgain && fundingSent"
               class="flex items-start gap-1.5 rounded-md border border-warning/40 bg-warning/5 p-2.5 text-sm text-warning"

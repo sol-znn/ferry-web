@@ -1350,6 +1350,31 @@ func (m *Manager) zenonExpectations(ctx context.Context, sw *Swap) znn.VerifyPar
 		want.Now = time.Now().Unix()
 		sw.log("could not read the Zenon frontier momentum (%v); using local time for the expiry check", merr)
 	}
+	// If this side is the participant who has NOT yet funded Bitcoin, refuse
+	// verification once our own Bitcoin contract's locktime has passed or is
+	// within MinLegRemaining: otherwise a late Zenon HTLC expiring in ~2h would
+	// satisfy both MinRemaining and MinExpiration (LockTime+2h) even though the
+	// Bitcoin contract is already expired and unsafe to fund.
+	if sw.Leg == LegSend && !sw.BitcoinLegIsInitiators() &&
+		sw.Funding == nil && sw.FundingBroadcast == nil &&
+		len(sw.Contract) > 0 && sw.LockTime > 0 {
+		now := want.Now
+		if local := time.Now().Unix(); local > now {
+			now = local
+		}
+		if now >= sw.LockTime {
+			want.RejectReason = fmt.Sprintf("this swap's unfunded Bitcoin contract already passed "+
+				"its timelock (%s) -- do not fund it; start a new swap instead",
+				time.Unix(sw.LockTime, 0).UTC().Format(time.RFC3339))
+		} else if rem := time.Duration(sw.LockTime-now) * time.Second; rem < MinLegRemaining {
+			want.RejectReason = fmt.Sprintf("this swap's unfunded Bitcoin contract expires in %s "+
+				"(at %s), under the %s minimum needed to fund and complete the swap safely -- "+
+				"start a new swap instead",
+				rem.Truncate(time.Minute),
+				time.Unix(sw.LockTime, 0).UTC().Format(time.RFC3339),
+				MinLegRemaining)
+		}
+	}
 	// The agreed amount is the decimal string the user typed and the node reports
 	// base units. Convert with the decimals of the token that was AGREED, not the
 	// one the entry names -- that is the counterparty's choice, and can be a token

@@ -462,6 +462,102 @@ func (s *Swap) FundingCommitBlocker() string {
 // waited on at all.
 func (s *Swap) FundingCommitted() bool { return s.FundingCommitBlocker() == "" }
 
+// BtcFundingBlockerAt reports why this side must not fund its Bitcoin contract
+// at `now`, returning a short machine-readable reason code and a human
+// explanation, or ("", "") when nothing blocks funding.
+//
+// Empty whenever this side is not waiting to fund a built send-leg contract.
+// Covers both roles on LegSend:
+//   - refuses when the contract's own locktime has passed or no longer leaves
+//     the minimum safety window (MinLegRemaining for a participant leg;
+//     MinLegGap+MinLegRemaining for an initiator leg whose participant Zenon
+//     HTLC must fit underneath it);
+//   - when Bitcoin is the participant's leg (!BitcoinLegIsInitiators), refuses
+//     until the initiator's Zenon HTLC exists, is verified, has at least
+//     MinLegRemaining left, and outlives the Bitcoin locktime by MinLegGap.
+func (s *Swap) BtcFundingBlockerAt(now time.Time) (reason, detail string) {
+	if s.Leg != LegSend || s.ContractAddr == "" || s.Funding != nil {
+		return "", ""
+	}
+	if s.State == StateRedeemed || s.State == StateRefunded {
+		return "", ""
+	}
+	lockTime := s.LockTime
+	if lockTime == 0 && len(s.Contract) > 0 {
+		if d, err := ParseContract(s.Contract); err == nil {
+			lockTime = d.LockTime
+		}
+	}
+	if s.State == StateExpired || (lockTime > 0 && now.Unix() >= lockTime) {
+		at := "unknown time"
+		if lockTime > 0 {
+			at = time.Unix(lockTime, 0).UTC().Format(time.RFC3339)
+		}
+		return "btc_expired", fmt.Sprintf("this Bitcoin contract's timelock (%s) has already "+
+			"passed -- funding it now leaves no safe swap window; start a new swap instead", at)
+	}
+	if lockTime > 0 {
+		need := MinLegRemaining
+		if s.BitcoinLegIsInitiators() {
+			need = MinLegGap + MinLegRemaining
+		}
+		if rem := time.Duration(lockTime-now.Unix()) * time.Second; rem < need {
+			return "btc_near_expiry", fmt.Sprintf("this Bitcoin contract's timelock (%s) is only "+
+				"%s away, under the %s minimum needed to fund and complete the swap safely -- "+
+				"start a new swap instead",
+				time.Unix(lockTime, 0).UTC().Format(time.RFC3339),
+				rem.Truncate(time.Minute), need)
+		}
+	}
+	if !s.BitcoinLegIsInitiators() {
+		if strings.TrimSpace(s.Zenon.HtlcID) == "" {
+			return "zenon_missing", "the initiator's Zenon HTLC has not been seen yet -- as the " +
+				"participant, do not pay this Bitcoin contract until their Zenon HTLC exists and " +
+				"passes verification (otherwise they can redeem your BTC immediately with the " +
+				"secret they already hold)"
+		}
+		if !s.Zenon.Verified {
+			return "zenon_unverified", "the initiator's Zenon HTLC has not passed verification " +
+				"yet -- do not pay this Bitcoin contract until it verifies against all agreed terms"
+		}
+		if s.Zenon.ExpirationTime <= 0 {
+			return "zenon_unverified", "the initiator's Zenon HTLC expiry is not recorded -- " +
+				"re-verify it against your Zenon node before funding Bitcoin"
+		}
+		if now.Unix() >= s.Zenon.ExpirationTime {
+			return "zenon_expired", fmt.Sprintf("the initiator's Zenon HTLC expired at %s and "+
+				"can be reclaimed -- do not pay this Bitcoin contract",
+				time.Unix(s.Zenon.ExpirationTime, 0).UTC().Format(time.RFC3339))
+		}
+		if rem := time.Duration(s.Zenon.ExpirationTime-now.Unix()) * time.Second; rem < MinLegRemaining {
+			return "zenon_near_expiry", fmt.Sprintf("the initiator's Zenon HTLC expires in %s "+
+				"(at %s), under the %s minimum needed to unlock after they redeem -- do not pay "+
+				"this Bitcoin contract",
+				rem.Truncate(time.Minute),
+				time.Unix(s.Zenon.ExpirationTime, 0).UTC().Format(time.RFC3339),
+				MinLegRemaining)
+		}
+		if lockTime > 0 {
+			earliest := lockTime + int64(MinLegGap/time.Second)
+			if s.Zenon.ExpirationTime < earliest {
+				return "zenon_ordering", fmt.Sprintf("the initiator's Zenon HTLC expires at %s, "+
+					"less than %s after this Bitcoin contract's timelock (%s) -- do not pay this "+
+					"Bitcoin contract",
+					time.Unix(s.Zenon.ExpirationTime, 0).UTC().Format(time.RFC3339),
+					MinLegGap,
+					time.Unix(lockTime, 0).UTC().Format(time.RFC3339))
+			}
+		}
+	}
+	return "", ""
+}
+
+// BtcFundingBlocker reports why this side must not fund Bitcoin now, or "".
+func (s *Swap) BtcFundingBlocker() string {
+	_, detail := s.BtcFundingBlockerAt(time.Now())
+	return detail
+}
+
 // MissingZenonTerms lists the terms of the Zenon leg this swap never recorded
 // and so cannot check an HTLC against: the address the HTLC must pay (this
 // user's own for an incoming HTLC, the counterparty's for one this user

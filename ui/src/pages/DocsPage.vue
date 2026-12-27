@@ -69,12 +69,13 @@ const STAGE_DETAIL: Record<(typeof STAGES)[number], string> = {
     'Agree the trade between yourselves, then exchange two strings: your offer, and the pubkey ' +
     'hash from the other side. Whoever sends Bitcoin builds the contract out of them.',
   Fund:
-    'The Bitcoin side pays the contract address from any wallet. Ferry watches for it and ' +
-    'pre-signs the refund the moment it appears.',
+    'The Bitcoin side pays the contract address from any wallet (first if Bitcoin initiated, or ' +
+    'only AFTER the initiator’s Zenon HTLC is verified if Zenon initiated). Ferry watches for it ' +
+    'and pre-signs the refund the moment it appears.',
   'Zenon leg':
-    'The ZNN side creates the HTLC — a button with the Syrius extension, a printed command ' +
-    'without it — and the other side verifies it against what was agreed: hashlock, parties, ' +
-    'token, amount, expiry.',
+    'The ZNN side creates the HTLC — first if Zenon initiated, or after Bitcoin funding settles ' +
+    'if Bitcoin initiated — and the other side verifies it against what was agreed: hashlock, ' +
+    'parties, token, amount, expiry.',
   Claim:
     'One side spends with the secret, which publishes it. That is what lets the other side spend ' +
     'theirs. Neither party is ever holding both amounts.',
@@ -391,33 +392,62 @@ const linkClass = 'text-primary underline-offset-4 hover:underline'
             <CardHeader class="pb-2">
               <CardTitle class="text-sm">Sending BTC, receiving ZNN</CardTitle>
             </CardHeader>
-            <CardContent>
-              <ol class="grid list-decimal gap-2 pl-4 text-sm marker:text-muted-foreground">
-                <li>
-                  Create the swap. If you are starting it, Ferry generates the secret and commits to
-                  its hash; if they started it, paste their offer and the form fills itself in.
-                </li>
-                <li>
-                  Send them your <span class="font-mono text-xs">swapoffer1:</span> string. It is
-                  public data — never the secret, never a key.
-                </li>
-                <li>Paste back the pubkey hash they return. Ferry builds the contract.</li>
-                <li><strong>Pay the contract address from any wallet.</strong></li>
-                <li>
-                  Refresh. Ferry sees the funding and pre-signs your refund.
-                  <strong>Download the recovery file now</strong> — the card will keep asking until
-                  you do.
-                </li>
-                <li>
-                  Verify their Zenon HTLC. Ferry finds it on chain, or you paste the id, and checks
-                  the hashlock, both parties, the token, the amount, the expiry and the hash type.
-                </li>
-                <li>
-                  If you hold the secret, unlock the Zenon HTLC to take the ZNN — that publishes the
-                  preimage, which is how they claim the BTC. If you do not, wait for them to redeem
-                  your contract; Refresh extracts the preimage from Bitcoin for you.
-                </li>
-              </ol>
+            <CardContent class="grid gap-3">
+              <div class="grid gap-1.5">
+                <p class="text-xs font-semibold text-muted-foreground">
+                  If you started the swap (you are the initiator)
+                </p>
+                <ol class="grid list-decimal gap-2 pl-4 text-sm marker:text-muted-foreground">
+                  <li>
+                    Create the swap — Ferry generates the secret and commits to its hash — and send
+                    them your <span class="font-mono text-xs">swapoffer1:</span> string (public data
+                    only, never the secret or a key).
+                  </li>
+                  <li>Paste back the pubkey hash they return. Ferry builds the contract.</li>
+                  <li><strong>Pay the contract address from any wallet.</strong></li>
+                  <li>
+                    Refresh. Ferry sees the funding and pre-signs your refund.
+                    <strong>Download the recovery file now</strong> — the card will keep asking
+                    until you do.
+                  </li>
+                  <li>
+                    Verify their Zenon HTLC (Ferry finds it on chain, or you paste the id). Ferry
+                    checks the hashlock, both parties, token, amount, expiry and hash type.
+                  </li>
+                  <li>
+                    Unlock the Zenon HTLC to take the ZNN — that publishes the preimage, which is
+                    how they claim the BTC.
+                  </li>
+                </ol>
+              </div>
+              <div class="grid gap-1.5 border-t border-border pt-3">
+                <p class="text-xs font-semibold text-muted-foreground">
+                  If they started the swap (you are the participant)
+                </p>
+                <ol class="grid list-decimal gap-2 pl-4 text-sm marker:text-muted-foreground">
+                  <li>
+                    Paste their <span class="font-mono text-xs">swapoffer1:</span> string and create
+                    the swap (using their hash and pubkey hash, or paste their pubkey hash once they
+                    send it). Ferry builds the contract.
+                  </li>
+                  <li>
+                    <strong>Verify their Zenon HTLC FIRST.</strong> Because they initiated and
+                    already hold the secret, <strong>do not pay any Bitcoin</strong> until the card
+                    shows their Zenon HTLC as verified (Ferry withholds the payment address and send
+                    button until it passes).
+                  </li>
+                  <li>
+                    Once their Zenon HTLC is verified, <strong>pay the contract address</strong>
+                    while enough time remains before its timelock, then Refresh and
+                    <strong>download the recovery file</strong>.
+                  </li>
+                  <li>
+                    Wait for them to redeem your Bitcoin contract; Refresh extracts the preimage
+                    from Bitcoin automatically so you can unlock their Zenon HTLC and collect your
+                    ZNN.
+                  </li>
+                </ol>
+              </div>
             </CardContent>
           </Card>
 

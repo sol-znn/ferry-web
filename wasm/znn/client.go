@@ -385,6 +385,10 @@ type VerifyParams struct {
 	// It applies when the Zenon leg is the INITIATOR's, which must outlive the
 	// participant's Bitcoin leg.
 	MinExpiration int64
+	// RejectReason, when non-empty, adds a hard (non-incomplete) refusal
+	// supplied by the swap manager (for example an unfunded participant
+	// Bitcoin contract whose own timelock has already passed or is too close).
+	RejectReason string
 }
 
 // incompleteCheck marks a refusal in which every problem was a check that could
@@ -431,6 +435,9 @@ func (c *Client) Verify(info *HtlcInfo, want VerifyParams) error {
 		problems = append(problems, fmt.Sprintf(
 			"%s, so that part of the HTLC cannot be checked. A skipped check reads exactly like "+
 				"a passed one, so this is a refusal: add it to the swap and verify again", term))
+	}
+	if want.RejectReason != "" {
+		problems = append(problems, want.RejectReason)
 	}
 	if want.ExpectID != "" && !strings.EqualFold(strings.TrimPrefix(info.ID, "0x"),
 		strings.TrimPrefix(want.ExpectID, "0x")) {
