@@ -234,6 +234,67 @@ function plain<T>(params: T): T {
 }
 
 /**
+ * Thrown by `sendAccountBlock` whenever the wallet's answer does NOT prove
+ * nothing was published — a timeout, a reply missing a transaction hash, or an
+ * ambiguous wallet/RPC error such as code 4900 or -32603.
+ *
+ * Callers MUST NOT blindly retry an HTLC create after catching this: signing a
+ * second time locks a second lot of ZNN under the same hashlock. When the
+ * underlying wallet promise is still live (after a timeout), `late` resolves to
+ * the `ZenonSendResult` if the user finishes approving it later, or `null` if
+ * the wallet eventually rejects or returns no hash.
+ */
+export class UncertainSendError extends Error {
+  readonly uncertain = true as const
+  readonly late?: Promise<ZenonSendResult | null>
+
+  constructor(message: string, late?: Promise<ZenonSendResult | null>) {
+    super(message)
+    this.name = 'UncertainSendError'
+    this.late = late
+  }
+}
+
+export function isUncertainSendError(err: unknown): err is UncertainSendError {
+  return (
+    err instanceof UncertainSendError ||
+    (Boolean(err) && typeof err === 'object' && (err as {uncertain?: unknown}).uncertain === true)
+  )
+}
+
+/** Codes whose EIP-1193 / JSON-RPC meaning guarantees the request failed
+ *  before signing or broadcast (user declined, not connected, unsupported, or
+ *  invalid request/params). */
+const DEFINITE_NOT_SENT_CODES = new Set([4001, 4100, 4200, -32600, -32601, -32602])
+
+function parseSendResult(
+  result: {hash?: string; block?: unknown} | null | undefined,
+): ZenonSendResult | null {
+  const hash = typeof result?.hash === 'string' ? result.hash.trim() : ''
+  if (!hash) return null
+  const signed =
+    result && result.block && typeof result.block === 'object'
+      ? (result.block as Record<string, unknown>)
+      : undefined
+  return {hash, signed}
+}
+
+function sendError(err: unknown, fallback: string): Error {
+  if (err instanceof UncertainSendError) return err
+  if (err && typeof err === 'object' && !(err instanceof Error)) {
+    const e = err as {code?: number; message?: string}
+    if (typeof e.code === 'number' && DEFINITE_NOT_SENT_CODES.has(e.code)) {
+      return walletError(err, fallback)
+    }
+    return new UncertainSendError(e.message || fallback)
+  }
+  if (err instanceof Error) {
+    return new UncertainSendError(err.message || fallback)
+  }
+  return new UncertainSendError(fallback)
+}
+
+/**
  * The provider's rejection as an `Error`. It rejects with `{code, message}` — a
  * plain object — so anything reading `err.message` gets `undefined` and anything
  * stringifying one gets "[object Object]". The codes are EIP-1193's: 4001 user
@@ -445,33 +506,59 @@ export async function revokeAccess(): Promise<void> {
  * selected. What this page decides — and all it decides — is `toAddress`,
  * `amount`, `tokenStandard` and `data`.
  */
-export async function sendAccountBlock(block: ZenonAccountBlock): Promise<ZenonSendResult> {
+export async function sendAccountBlock(
+  block: ZenonAccountBlock,
+  opts?: {timeoutMs?: number},
+): Promise<ZenonSendResult> {
   const p = requireProvider()
+  const timeoutMs = opts?.timeoutMs ?? SEND_TIMEOUT_MS
+  const rawPromise = p.sendAccountBlock(plain(block))
+  // Keep a derived promise attached to the still-live wallet request so that
+  // if a timeout fires while the user still has Syrius open, a later approval
+  // is still observed and recorded instead of silently dropped.
+  const late: Promise<ZenonSendResult | null> = rawPromise.then(
+    (res) => parseSendResult(res),
+    () => null,
+  )
+
   let result: {hash?: string; block?: unknown}
   try {
-    result = await withTimeout(
-      p.sendAccountBlock(plain(block)),
-      SEND_TIMEOUT_MS,
-      'Syrius did not answer within ten minutes. It may still have published: check the chain ' +
-        'with "Find it" before trying again, because signing a second time locks a second ' +
-        'lot of ZNN.',
-    )
+    result = await new Promise<{hash?: string; block?: unknown}>((resolve, reject) => {
+      const timer = window.setTimeout(
+        () =>
+          reject(
+            new UncertainSendError(
+              'Syrius did not answer within ten minutes. It may still have published: search the ' +
+                'chain with "Find it" before trying again, because signing a second time locks a ' +
+                'second lot of ZNN.',
+              late,
+            ),
+          ),
+        timeoutMs,
+      )
+      rawPromise.then(
+        (value) => {
+          window.clearTimeout(timer)
+          resolve(value)
+        },
+        (err) => {
+          window.clearTimeout(timer)
+          reject(err)
+        },
+      )
+    })
   } catch (err) {
-    throw walletError(err, 'The wallet did not publish the block.')
+    throw sendError(err, 'The wallet did not confirm whether the block was published.')
   }
 
-  const hash = typeof result?.hash === 'string' ? result.hash : ''
-  if (!hash) {
-    throw new Error(
-      'The wallet says the block was sent but reported no transaction hash. Find the HTLC ' +
-        'id with "Find it", or copy it out of the wallet history.',
+  const parsed = parseSendResult(result)
+  if (!parsed) {
+    throw new UncertainSendError(
+      'The wallet says the block was sent but reported no transaction hash. Search the chain ' +
+        'with "Find it", or copy the HTLC id out of the wallet history.',
     )
   }
-  const signed =
-    result.block && typeof result.block === 'object'
-      ? (result.block as Record<string, unknown>)
-      : undefined
-  return {hash, signed}
+  return parsed
 }
 
 /** A signed statement, in the shape wasm/board.go verifies. */

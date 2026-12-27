@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/zenon/ferry-web/wasm/chain"
+	"github.com/zenon/ferry-web/wasm/znn"
 )
 
 // diffSignedBlock is the check that runs after the wallet has already acted, so
@@ -445,5 +447,394 @@ func TestZenonAmountsAreCanonical(t *testing.T) {
 	if _, err := m.Create(CreateParams{Role: RoleInitiator, Leg: LegSend, AmountSats: 400_000,
 		DestAddr: regtestDest, ZenonAmount: " 1.25 "}); err != nil {
 		t.Errorf("a plain amount was refused at create: %v", err)
+	}
+}
+
+// planCreate enforces MaxZenonCreateLock against BOTH the latest momentum time
+// and the local clock, refuses pre-upgrade swaps with excessive BTC locktimes,
+// and warns on locks longer than 72h.
+func TestPlanCreateCapsExpirationAgainstMomentumAndClock(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Method {
+		case "embedded.token.getByZts":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{
+				"tokenStandard": znn.ZnnTokenStandard,
+				"decimals":      8,
+			}})
+		case "embedded.htlc.getProxyUnlockStatus":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": true})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": nil})
+		}
+	}))
+	defer srv.Close()
+
+	mgr := &Manager{
+		Store:   NewStore(NewMemStorage()),
+		Chain:   &stubBackend{feeRate: 2},
+		Znn:     znn.New(srv.URL),
+		Network: "regtest",
+	}
+	now := time.Now().UTC().Unix()
+	peer := "z1qq6eg8n43g032hanpsfp02qcdmv7zfj3y2lt5d"
+	_, hash, _ := NewSecret()
+
+	baseSwap := func(btcLock, expSecs int64) *Swap {
+		return &Swap{
+			ID: "cc00000000000001", Network: "regtest", Role: RoleInitiator, Leg: LegReceive,
+			State: StateAwaitingFunding, Key: mustKey(t), SecretHash: hash, AmountSats: 400_000,
+			Contract: []byte{0x51}, ContractAddr: regtestDest, DestAddr: regtestDest,
+			LockTime: btcLock,
+			Zenon: ZenonLeg{
+				SelfAddress:       peer,
+				PeerAddress:       peer,
+				AmountDisplay:     "10",
+				ExpirationSeconds: int(expSecs),
+			},
+		}
+	}
+
+	// 1. Huge ExpirationSeconds (30 days) refused against momentum & clock.
+	swHuge := baseSwap(now+48*3600, 30*24*3600)
+	p1 := &walletBlockPlan{Block: newWalletBlock(69, peer)}
+	if err := planCreate(t.Context(), mgr, swHuge, peer, &znn.Momentum{Timestamp: now}, p1); err == nil ||
+		!strings.Contains(err.Error(), "refusing to lock") {
+		t.Fatalf("planCreate accepted 30-day ExpirationSeconds: %v", err)
+	}
+
+	// 2. Hostile Zenon node serving a far-future momentum timestamp (2035) refused by wall clock.
+	swNormal := baseSwap(now+24*3600, 48*3600)
+	p2 := &walletBlockPlan{Block: newWalletBlock(69, peer)}
+	farFutureMom := &znn.Momentum{Timestamp: now + 365*24*3600}
+	if err := planCreate(t.Context(), mgr, swNormal, peer, farFutureMom, p2); err == nil ||
+		!strings.Contains(err.Error(), "refusing to lock") {
+		t.Fatalf("planCreate accepted far-future momentum timestamp: %v", err)
+	}
+
+	// 3. Pre-upgrade swap with multi-year BTC LockTime refused even if ExpirationSeconds is small.
+	swOldLock := baseSwap(now+60*24*3600, 48*3600)
+	p3 := &walletBlockPlan{Block: newWalletBlock(69, peer)}
+	if err := planCreate(t.Context(), mgr, swOldLock, peer, &znn.Momentum{Timestamp: now}, p3); err == nil ||
+		!strings.Contains(err.Error(), "excessive timelock") {
+		t.Fatalf("planCreate accepted pre-upgrade excessive LockTime: %v", err)
+	}
+
+	// 4. Valid 5-day lock succeeds and emits a long-lock warning on plan.Warnings.
+	swFiveDays := baseSwap(now+4*24*3600, 5*24*3600)
+	p4 := &walletBlockPlan{Block: newWalletBlock(69, peer)}
+	if err := planCreate(t.Context(), mgr, swFiveDays, peer, &znn.Momentum{Timestamp: now}, p4); err != nil {
+		t.Fatalf("planCreate refused valid 5-day lock: %v", err)
+	}
+	warned := false
+	for _, w := range p4.Warnings {
+		if strings.Contains(w, "longer than the usual 48h") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Fatalf("5-day lock produced no long-lock warning: %v", p4.Warnings)
+	}
+}
+
+// Persistent uncertain-create guard: once a wallet create is in flight or its
+// reply is uncertain (or handleWalletSent rejects a mismatched block), the
+// swap records CreatePendingAt so reloads and Auto Mode cannot issue a second
+// lock. Clearing it requires both a clean chain check AND the minimum
+// confirmation wait unless the HTLC is already found on chain.
+func TestZenonCreatePendingGuardAndCheckPending(t *testing.T) {
+	now := time.Now().UTC().Unix()
+	self := "z1qq6eg8n43g032hanpsfp02qcdmv7zfj3y2lt5d"
+	peer := "z1qqvwzz2xq7q5gwk6uhcddgrpxlfcyzc8rsu82s"
+	_, hash, _ := NewSecret()
+	htlcID := strings.Repeat("ab", 32)
+	var returnHTLC bool
+	htlcInContract := true
+	tipUnix := now
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Method {
+		case "ledger.getFrontierMomentum":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{
+				"height": 100, "timestamp": tipUnix, "chainIdentifier": 69,
+			}})
+		case "ledger.getAccountBlocksByPage":
+			if !returnHTLC {
+				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{
+					"list": []any{}, "count": 0, "more": false,
+				}})
+				return
+			}
+			peerAddr, _ := znn.ParseAddress(peer)
+			callData, _ := znn.PackCreate(peerAddr, now+48*3600, znn.HashTypeSHA256, SecretSize, hash)
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{
+				"list": []map[string]any{{
+					"hash":               htlcID,
+					"address":            self,
+					"toAddress":          znn.HtlcContractAddress,
+					"data":               base64.StdEncoding.EncodeToString(callData),
+					"confirmationDetail": map[string]any{"momentumTimestamp": now},
+				}},
+				"count": 1, "more": false,
+			}})
+		case "embedded.htlc.getById":
+			if !returnHTLC || !htlcInContract {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0", "id": 1,
+					"error": map[string]any{"code": -32000, "message": "data non existent"},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{
+				"id":             htlcID,
+				"timeLocked":     self,
+				"hashLocked":     peer,
+				"tokenStandard":  znn.ZnnTokenStandard,
+				"amount":         "1000000000",
+				"expirationTime": now + 48*3600,
+				"hashType":       znn.HashTypeSHA256,
+				"keyMaxSize":     32,
+				"hashLock":       base64.StdEncoding.EncodeToString(hash),
+			}})
+		case "embedded.token.getByZts":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{
+				"tokenStandard": znn.ZnnTokenStandard,
+				"symbol":        "ZNN",
+				"decimals":      8,
+			}})
+		case "embedded.htlc.getProxyUnlockStatus":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": true})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": nil})
+		}
+	}))
+	defer srv.Close()
+
+	st := NewStore(NewMemStorage())
+	api := &API{Store: st}
+	sw := &Swap{
+		ID: "cc00000000000002", Network: "regtest", Role: RoleInitiator, Leg: LegReceive,
+		State: StateAwaitingFunding, Key: mustKey(t), SecretHash: hash, AmountSats: 400_000,
+		Contract: []byte{0x51}, ContractAddr: regtestDest, DestAddr: regtestDest,
+		LockTime: now + 24*3600,
+		Zenon: ZenonLeg{
+			SelfAddress:       self,
+			PeerAddress:       peer,
+			AmountDisplay:     "10",
+			ExpirationSeconds: 48 * 3600,
+		},
+	}
+	if err := st.Save(sw); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Pre-send claim marks CreatePendingAt + CreatePendingUnsettled, commits
+	//    the contract, refuses duplicate claims, and blocks planCreate.
+	pendBody, _ := json.Marshal(map[string]any{"id": sw.ID})
+	if _, err := handleZenonCreatePending(t.Context(), api, pendBody); err != nil {
+		t.Fatalf("handleZenonCreatePending claim: %v", err)
+	}
+	if _, err := handleZenonCreatePending(t.Context(), api, pendBody); err == nil {
+		t.Fatal("handleZenonCreatePending allowed a duplicate pre-send claim")
+	}
+	loaded, _ := st.Load(sw.ID)
+	if loaded.Zenon.CreatePendingAt == nil || !loaded.Zenon.CreatePendingUnsettled {
+		t.Fatalf("claim did not persist pending/unsettled: %+v", loaded.Zenon)
+	}
+	if committed, _ := loaded.ContractCommitted(); !committed {
+		t.Fatal("ContractCommitted returned false while CreatePendingAt is set")
+	}
+	mgr := &Manager{Store: st, Chain: &stubBackend{feeRate: 2}, Znn: znn.New(srv.URL), Network: "regtest"}
+	p := &walletBlockPlan{Block: newWalletBlock(69, self)}
+	if err := planCreate(t.Context(), mgr, loaded, self, &znn.Momentum{Timestamp: now}, p); err == nil ||
+		!strings.Contains(err.Error(), "unknown outcome") {
+		t.Fatalf("planCreate allowed second create while CreatePendingAt is set: %v", err)
+	}
+
+	// 1b. While CreatePendingUnsettled is true (e.g. tab reloaded mid-Syrius
+	//     prompt), aging 90s must NOT clear the guard (requires 11m unsettled wait).
+	checkBody, _ := json.Marshal(map[string]any{
+		"id":       sw.ID,
+		"settings": map[string]any{"network": "regtest", "znnUrl": srv.URL},
+	})
+	aged90 := time.Now().UTC().Add(-90 * time.Second)
+	loaded.Zenon.CreatePendingAt = &aged90
+	if err := st.Save(loaded); err != nil {
+		t.Fatal(err)
+	}
+	resRaw, err := handleZenonCheckPending(t.Context(), api, checkBody)
+	if err != nil {
+		t.Fatalf("handleZenonCheckPending (unsettled 90s): %v", err)
+	}
+	res := resRaw.(map[string]any)
+	if res["cleared"].(bool) || !res["unsettled"].(bool) || res["waitSeconds"].(int) <= 0 {
+		t.Fatalf("unsettled create cleared at 90s after reload: %+v", res)
+	}
+
+	// 2. Definite pre-send decline clears the claim cleanly.
+	clearBody, _ := json.Marshal(map[string]any{"id": sw.ID, "clearDefiniteNotSent": true})
+	if _, err := handleZenonCreatePending(t.Context(), api, clearBody); err != nil {
+		t.Fatalf("clearDefiniteNotSent: %v", err)
+	}
+	afterDecline, _ := st.Load(sw.ID)
+	if afterDecline.Zenon.CreatePendingAt != nil || afterDecline.Zenon.CreatePendingUnsettled {
+		t.Fatalf("clearDefiniteNotSent did not clear pending state: %+v", afterDecline.Zenon)
+	}
+
+	// 3. Real handleWalletSent mismatch (sending valid proposed + signed with a
+	//    different signer) MUST run diffSignedBlock, re-stamp CreatePendingAt,
+	//    store CreatePendingHash, refuse clearDefiniteNotSent, and NEVER clear
+	//    on an empty chain search even hours later.
+	if _, err := handleZenonCreatePending(t.Context(), api, pendBody); err != nil {
+		t.Fatal(err)
+	}
+	prop := proposal()
+	prop.Address = self
+	signedMismatch := signedFrom(prop)
+	signedMismatch["address"] = peer // user switched account in Syrius
+	mismatchHash := strings.Repeat("cd", 32)
+	sentBody, _ := json.Marshal(map[string]any{
+		"id":       sw.ID,
+		"action":   "create",
+		"hash":     mismatchHash,
+		"proposed": prop,
+		"signed":   signedMismatch,
+		"settings": map[string]any{"network": "regtest", "znnUrl": srv.URL},
+	})
+	if _, err := handleWalletSent(t.Context(), api, sentBody); err == nil ||
+		!strings.Contains(err.Error(), "not the one this page built") {
+		t.Fatalf("handleWalletSent did not report real signed-block mismatch: %v", err)
+	}
+	afterMismatch, _ := st.Load(sw.ID)
+	if afterMismatch.Zenon.CreatePendingAt == nil || afterMismatch.Zenon.CreatePendingHash != mismatchHash {
+		t.Fatalf("mismatch did not persist CreatePendingAt/Hash: %+v", afterMismatch.Zenon)
+	}
+	if _, err := handleZenonCreatePending(t.Context(), api, clearBody); err == nil {
+		t.Fatal("clearDefiniteNotSent cleared a CreatePendingHash")
+	}
+	wayOld := time.Now().UTC().Add(-2 * time.Hour)
+	afterMismatch.Zenon.CreatePendingAt = &wayOld
+	if err := st.Save(afterMismatch); err != nil {
+		t.Fatal(err)
+	}
+	resRaw, err = handleZenonCheckPending(t.Context(), api, checkBody)
+	if err != nil {
+		t.Fatalf("handleZenonCheckPending (with hash): %v", err)
+	}
+	res = resRaw.(map[string]any)
+	if res["cleared"].(bool) || !strings.Contains(res["error"].(string), mismatchHash) {
+		t.Fatalf("empty search cleared CreatePendingHash or hid hash: %+v", res)
+	}
+
+	// 4. Re-stamping on settlement (70s in Syrius, then uncertain outcome) +
+	//    lagging Zenon node rejection + clearing once synced and past wait.
+	sw2 := &Swap{
+		ID: "cc00000000000003", Network: "regtest", Role: RoleInitiator, Leg: LegReceive,
+		State: StateAwaitingFunding, Key: mustKey(t), SecretHash: hash, AmountSats: 400_000,
+		Contract: []byte{0x51}, ContractAddr: regtestDest, DestAddr: regtestDest,
+		LockTime: now + 24*3600,
+		Zenon: ZenonLeg{
+			SelfAddress:       self,
+			PeerAddress:       peer,
+			AmountDisplay:     "10",
+			ExpirationSeconds: 48 * 3600,
+		},
+	}
+	if err := st.Save(sw2); err != nil {
+		t.Fatal(err)
+	}
+	pend2Body, _ := json.Marshal(map[string]any{"id": sw2.ID})
+	check2Body, _ := json.Marshal(map[string]any{
+		"id":       sw2.ID,
+		"settings": map[string]any{"network": "regtest", "znnUrl": srv.URL},
+	})
+	if _, err := handleZenonCreatePending(t.Context(), api, pend2Body); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate 70s spent in Syrius before missing-hash reply arrives and settles.
+	s2, _ := st.Load(sw2.ID)
+	t70 := time.Now().UTC().Add(-70 * time.Second)
+	s2.Zenon.CreatePendingAt = &t70
+	_ = st.Save(s2)
+	settleBody, _ := json.Marshal(map[string]any{"id": sw2.ID, "settle": true, "unsettled": false})
+	if _, err := handleZenonCreatePending(t.Context(), api, settleBody); err != nil {
+		t.Fatalf("settle re-stamp: %v", err)
+	}
+	resRaw, err = handleZenonCheckPending(t.Context(), api, check2Body)
+	if err != nil {
+		t.Fatalf("immediate check after settle: %v", err)
+	}
+	res = resRaw.(map[string]any)
+	if res["cleared"].(bool) || res["waitSeconds"].(int) <= 0 {
+		t.Fatalf("re-stamped settle cleared immediately: %+v", res)
+	}
+	// Now age past 60s, but point at a lagging node 14 minutes behind -> MUST NOT clear.
+	s2, _ = st.Load(sw2.ID)
+	old65 := time.Now().UTC().Add(-(createPendingMinWait + 5*time.Second))
+	s2.Zenon.CreatePendingAt = &old65
+	_ = st.Save(s2)
+	tipUnix = now - 14*60
+	resRaw, err = handleZenonCheckPending(t.Context(), api, check2Body)
+	if err != nil {
+		t.Fatalf("lagging node check: %v", err)
+	}
+	res = resRaw.(map[string]any)
+	if res["cleared"].(bool) || !strings.Contains(res["error"].(string), "behind") {
+		t.Fatalf("lagging node cleared pending create: %+v", res)
+	}
+	// Once node catches up to current time, empty check clears cleanly.
+	tipUnix = now
+	resRaw, err = handleZenonCheckPending(t.Context(), api, check2Body)
+	if err != nil {
+		t.Fatalf("synced aged check: %v", err)
+	}
+	res = resRaw.(map[string]any)
+	if res["found"].(bool) || !res["cleared"].(bool) {
+		t.Fatalf("synced aged empty check did not clear guard: %+v", res)
+	}
+
+	// 5. Unadopted candidate on chain returns {found: true, cleared: false} and
+	//    keeps CreatePendingAt set; once in contract, adopts it and refuses any
+	//    subsequent handleZenonCreatePending claim.
+	if _, err := handleZenonCreatePending(t.Context(), api, pend2Body); err != nil {
+		t.Fatal(err)
+	}
+	returnHTLC = true
+	htlcInContract = false
+	resRaw, err = handleZenonCheckPending(t.Context(), api, check2Body)
+	if err != nil {
+		t.Fatalf("unadopted candidate returned raw error: %v", err)
+	}
+	res = resRaw.(map[string]any)
+	if !res["found"].(bool) || res["cleared"].(bool) {
+		t.Fatalf("unadopted candidate did not report found=true cleared=false: %+v", res)
+	}
+	stillP2, _ := st.Load(sw2.ID)
+	if stillP2.Zenon.CreatePendingAt == nil {
+		t.Fatal("unadopted candidate cleared CreatePendingAt")
+	}
+
+	htlcInContract = true
+	resRaw, err = handleZenonCheckPending(t.Context(), api, check2Body)
+	if err != nil {
+		t.Fatalf("handleZenonCheckPending (found): %v", err)
+	}
+	res = resRaw.(map[string]any)
+	if !res["found"].(bool) || !res["cleared"].(bool) {
+		t.Fatalf("found HTLC was not adopted: %+v", res)
+	}
+	adopted, _ := st.Load(sw2.ID)
+	if adopted.Zenon.HtlcID != htlcID || adopted.Zenon.CreatePendingAt != nil {
+		t.Fatalf("adopted swap state wrong: htlcId=%q pending=%v", adopted.Zenon.HtlcID, adopted.Zenon.CreatePendingAt)
+	}
+	if _, err := handleZenonCreatePending(t.Context(), api, pend2Body); err == nil {
+		t.Fatal("handleZenonCreatePending accepted claim when HtlcID is already set")
 	}
 }

@@ -129,6 +129,168 @@ const contractIn = ref('')
 const htlcIn = ref('')
 const secretIn = ref('')
 const destIn = ref('')
+const spendFeeRate = ref('')
+const confirmHighFee = ref(false)
+const rejectedFeeSats = ref<number | null>(null)
+const feeOverrideNeeded = ref<'cap' | 'ceiling' | null>(null)
+
+// The fee the card is actually about to pay on an automatic Redeem or Refund.
+// For a send leg that already holds a pre-signed refund, Refund broadcasts that
+// stored transaction rather than querying a live fee estimate, so the warning
+// checks the stored refund's fee rather than the live node quote.
+const quotedSpend = computed(() => {
+  if (props.swap.leg === 'send' && props.swap.refundTx) {
+    const tx = props.swap.refundTx
+    return {
+      fee: tx.fee,
+      feeRate: tx.fee / Math.max(1, tx.vsize),
+      presigned: true,
+    }
+  }
+  const c = unlockCost.value
+  if (!c) return null
+  const fee = props.swap.leg === 'send' ? c.refund.fee : c.redeem.fee
+  return {fee, feeRate: c.feeRate, presigned: false}
+})
+
+const highFeeWarning = computed(() => {
+  const q = quotedSpend.value
+  const fundingValue = props.swap.funding?.value ?? 0
+  if (!q || fundingValue <= 0) return ''
+  if (!q.presigned && q.feeRate > 500) {
+    return `The Bitcoin node quoted ${q.feeRate.toFixed(2)} sat/vB (above the 500 sat/vB automatic ceiling). Enter an explicit sat/vB fee rate below if you intend to broadcast.`
+  }
+  if (q.fee * 4 > fundingValue) {
+    const pct = ((q.fee * 100) / fundingValue).toFixed(1)
+    if (q.presigned) {
+      return `Pre-signed refund fee (${sats(q.fee)}, ${pct}% of ${sats(fundingValue)}) exceeds the 25% automatic cap.`
+    }
+    return `Current fee (${sats(q.fee)}, ${pct}% of ${sats(fundingValue)} at ${q.feeRate.toFixed(2)} sat/vB) exceeds the 25% automatic cap.`
+  }
+  return ''
+})
+
+// Concrete satoshi ceiling that the checkbox confirms. Bound to a specific
+// figure so a malicious Esplora server cannot quote 28% on the first click and
+// spike to 98% on the confirmed click.
+const confirmableFeeSats = computed(() => {
+  if (feeOverrideNeeded.value === 'ceiling') return 0
+  if (rejectedFeeSats.value !== null && rejectedFeeSats.value > 0) return rejectedFeeSats.value
+  const q = quotedSpend.value
+  if (!q || (!q.presigned && q.feeRate > 500)) return 0
+  const fundingValue = props.swap.funding?.value ?? 0
+  return fundingValue > 0 && q.fee * 4 > fundingValue ? q.fee : 0
+})
+
+const showHighFeePanel = computed(
+  () =>
+    (canRedeem.value || canRefund.value) &&
+    Boolean(highFeeWarning.value || feeOverrideNeeded.value),
+)
+
+const canConfirmHighFee = computed(() => confirmableFeeSats.value > 0)
+
+function clearFeeOverrideState() {
+  spendFeeRate.value = ''
+  confirmHighFee.value = false
+  rejectedFeeSats.value = null
+  feeOverrideNeeded.value = null
+}
+
+// Clear stale confirmation whenever the swap, funding, typed rate, or confirmed
+// fee ceiling changes.
+watch(
+  [() => props.swap.id, () => props.swap.funding?.value, spendFeeRate, confirmableFeeSats],
+  () => {
+    confirmHighFee.value = false
+  },
+)
+
+watch([() => props.swap.id, () => props.swap.funding?.value], () => {
+  clearFeeOverrideState()
+})
+
+// A hidden fee-rate input must never stay armed and silently override a later
+// automatic broadcast once the high-fee panel goes away.
+watch(showHighFeePanel, (shown) => {
+  if (!shown) {
+    spendFeeRate.value = ''
+    confirmHighFee.value = false
+    rejectedFeeSats.value = null
+  }
+})
+
+function parsedSpendFee(): number | undefined {
+  if (!showHighFeePanel.value) return undefined
+  const raw = spendFeeRate.value.trim()
+  if (!raw) return undefined
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new Error('Fee rate must be a positive number of sat/vB (or leave blank for auto).')
+  }
+  return n
+}
+
+function spendOverrides(): {feeRate?: number; maxFeeSats?: number} {
+  if (!showHighFeePanel.value) return {}
+  const feeRate = parsedSpendFee()
+  if (feeRate !== undefined) return {feeRate}
+  if (confirmHighFee.value && confirmableFeeSats.value > 0) {
+    return {maxFeeSats: confirmableFeeSats.value}
+  }
+  return {}
+}
+
+function observeSpendError(msg: string) {
+  const m = msg.match(/live fee rose to (\d+) sat/) ?? msg.match(/confirm paying up to (\d+) sat/)
+  if (m) {
+    const n = Number(m[1])
+    if (Number.isSafeInteger(n) && n > 0) {
+      rejectedFeeSats.value = n
+      feeOverrideNeeded.value = 'cap'
+      confirmHighFee.value = false
+      return
+    }
+  }
+  if (
+    msg.includes('automatic ceiling') ||
+    msg.includes('unusable fee estimate') ||
+    msg.includes('dust limit')
+  ) {
+    rejectedFeeSats.value = null
+    feeOverrideNeeded.value = 'ceiling'
+    confirmHighFee.value = false
+  } else if (msg.includes('automatic cap') || msg.includes('fee you confirmed')) {
+    feeOverrideNeeded.value = 'cap'
+    confirmHighFee.value = false
+  }
+}
+
+async function runSpend(kind: 'redeem' | 'refund', automatic = false) {
+  let opts: {feeRate?: number; maxFeeSats?: number} = {}
+  if (!automatic) {
+    try {
+      opts = spendOverrides()
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : String(e)
+      return
+    }
+  }
+  const what =
+    kind === 'redeem'
+      ? 'redeemed the Bitcoin contract, which publishes the preimage on Bitcoin'
+      : 'refunded the Bitcoin contract — this swap is over'
+  await runAndTell(what, () =>
+    kind === 'redeem'
+      ? api.redeem(props.swap.id, destForSpend.value, settings.value, opts)
+      : api.refund(props.swap.id, destForSpend.value, settings.value, opts),
+  )
+  if (error.value) {
+    observeSpendError(error.value)
+  } else {
+    clearFeeOverrideState()
+  }
+}
 
 // A verification result describes one HTLC id at one moment; leaving it on the
 // card would keep showing "verified" beside a leg since re-checked and refused.
@@ -800,9 +962,7 @@ async function autoStep() {
 
   if (canRedeem.value && destForSpend.value && props.swap.funding?.confirmed) {
     if (!autoMode.claim(props.swap.id, 'redeem')) return
-    await runAndTell('redeemed the Bitcoin contract, which publishes the preimage on Bitcoin', () =>
-      api.redeem(props.swap.id, destForSpend.value, settings.value),
-    )
+    await runSpend('redeem', true)
     if (error.value) autoMode.halt(props.swap.id, error.value)
   }
 }
@@ -1662,6 +1822,37 @@ async function downloadRecovery() {
         </p>
       </Note>
 
+      <!-- High-fee confirmation / explicit fee-rate override when a server
+           quote exceeds the automatic ceiling or 25% of the contract value. -->
+      <div
+        v-if="showHighFeePanel"
+        class="grid gap-2 rounded-md border border-warning/50 bg-warning/10 p-3 text-xs"
+      >
+        <p class="font-semibold text-warning">
+          {{
+            highFeeWarning ||
+            (confirmableFeeSats > 0
+              ? `Bitcoin fee (${sats(confirmableFeeSats)}) exceeds the 25% automatic cap.`
+              : 'Bitcoin fee exceeds the automatic safety cap; enter an explicit sat/vB fee rate below if you intend to broadcast.')
+          }}
+        </p>
+        <div class="flex flex-wrap items-center gap-3">
+          <label v-if="canConfirmHighFee" class="flex cursor-pointer items-center gap-2">
+            <input v-model="confirmHighFee" type="checkbox" class="shrink-0" />
+            <span>
+              I checked the fee above and explicitly want to broadcast at up to
+              {{ sats(confirmableFeeSats) }}
+            </span>
+          </label>
+          <Input
+            v-model="spendFeeRate"
+            inputmode="decimal"
+            placeholder="explicit sat/vB"
+            class="h-8 w-36 font-mono text-xs tabular-nums"
+          />
+        </div>
+      </div>
+
       <!-- Actions, loudest first: the one thing this swap can do now, then the
            ones that are always available. -->
       <div class="flex flex-wrap gap-2">
@@ -1672,12 +1863,7 @@ async function downloadRecovery() {
         <Button
           v-if="canRedeem"
           :disabled="chainBlocked || !destForSpend"
-          @click="
-            runAndTell(
-              'redeemed the Bitcoin contract, which publishes the preimage on Bitcoin',
-              () => api.redeem(swap.id, destForSpend, settings),
-            )
-          "
+          @click="runSpend('redeem')"
         >
           Redeem with secret
         </Button>
@@ -1685,11 +1871,7 @@ async function downloadRecovery() {
           v-if="canRefund"
           variant="destructive"
           :disabled="chainBlocked || !destForSpend"
-          @click="
-            runAndTell('refunded the Bitcoin contract — this swap is over', () =>
-              api.refund(swap.id, destForSpend, settings),
-            )
-          "
+          @click="runSpend('refund')"
         >
           Refund (timelock expired)
         </Button>
@@ -1697,7 +1879,13 @@ async function downloadRecovery() {
           variant="outline"
           size="sm"
           :disabled="chainBlocked"
-          @click="run(() => api.refresh(swap.id, settings))"
+          @click="
+            () => {
+              feeOverrideNeeded = null
+              rejectedFeeSats = null
+              return run(() => api.refresh(swap.id, settings))
+            }
+          "
         >
           <RefreshCwIcon />
           Refresh from chain

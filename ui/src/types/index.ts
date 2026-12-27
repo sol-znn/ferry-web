@@ -80,6 +80,17 @@ export interface ZenonLeg {
   verifyError?: string
   /** Not checked against the chain YET — not checked and found wanting. */
   verifyPending?: boolean
+  /** ISO timestamp recorded when an htlc.Create was handed to Syrius (and
+   *  re-stamped when an uncertain outcome settles), persisted so reloads and
+   *  Auto Mode cannot double-lock ZNN under the same hashlock. */
+  createPendingAt?: string
+  /** True while the Syrius approval window may still be open (in flight, timed
+   *  out with an unsettled promise, or reloaded mid-send). */
+  createPendingUnsettled?: boolean
+  /** Block hash reported by Syrius as published when walletSent refused to
+   *  attach it (for example after an account switch). Never cleared on an empty
+   *  chain search. */
+  createPendingHash?: string
   /**
    * The transaction this browser published to unlock the counterparty's HTLC. An
    * unlock deletes the entry, so afterwards no node can be asked whether this leg

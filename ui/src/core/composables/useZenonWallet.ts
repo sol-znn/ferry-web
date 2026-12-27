@@ -1,4 +1,5 @@
 import {computed, onScopeDispose, readonly, ref} from 'vue'
+import {isDev} from '@/core/env'
 
 import {
   canSignMessage,
@@ -47,6 +48,118 @@ const nodeUrl = ref('')
 const connecting = ref(false)
 const sending = ref(false)
 const error = ref('')
+
+/**
+ * Swaps whose latest `htlc.Create` wallet send is in flight or ended with an
+ * unknown outcome (timeout, missing hash, ambiguous wallet error, or post-send
+ * mismatch). Persisted in localStorage alongside the swap's own CreatePendingAt
+ * field so a page reload or Auto Mode can never silently open a second create
+ * that would double-lock ZNN under the same hashlock.
+ */
+const UNCERTAIN_STORAGE_KEY = isDev ? 'ferry.dev.zenon.uncertain' : 'ferry.zenon.uncertain'
+
+export interface UncertainCreateEntry {
+  at: number
+  unsettled?: boolean
+  hash?: string
+}
+
+function readUncertain(): Record<string, UncertainCreateEntry> {
+  try {
+    const raw = localStorage.getItem(UNCERTAIN_STORAGE_KEY)
+    const v: unknown = JSON.parse(raw || '{}')
+    if (!v || typeof v !== 'object') return {}
+    const out: Record<string, UncertainCreateEntry> = {}
+    for (const [k, entry] of Object.entries(v as Record<string, unknown>)) {
+      if (typeof entry === 'number' && Number.isFinite(entry) && entry > 0) {
+        out[k] = {at: entry}
+      } else if (entry && typeof entry === 'object') {
+        const rec = entry as Record<string, unknown>
+        if (typeof rec.at === 'number' && Number.isFinite(rec.at) && rec.at > 0) {
+          out[k] = {
+            at: rec.at,
+            ...(rec.unsettled === true ? {unsettled: true} : {}),
+            ...(typeof rec.hash === 'string' && rec.hash ? {hash: rec.hash} : {}),
+          }
+        }
+      }
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+function saveUncertain(map: Record<string, UncertainCreateEntry>) {
+  try {
+    localStorage.setItem(UNCERTAIN_STORAGE_KEY, JSON.stringify(map))
+  } catch {
+    // Storage refused; the Go swap record still persists CreatePendingAt.
+  }
+}
+
+const uncertainCreates = ref<Record<string, UncertainCreateEntry>>(readUncertain())
+
+// Sync across browser tabs so a create started in another tab blocks signing
+// here immediately even if this tab already had a prepared plan on screen.
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('storage', (e) => {
+    if (e.key === UNCERTAIN_STORAGE_KEY) {
+      uncertainCreates.value = readUncertain()
+    }
+  })
+}
+
+/** Swaps whose timed-out Syrius `sendAccountBlock` promise is still unsettled
+ *  in this tab (the approval window may still be open). While true, no empty
+ *  chain search may clear the create guard. */
+const pendingLateCreates = ref<Record<string, boolean>>({})
+
+function isCreateUncertain(swapId: string): boolean {
+  return Boolean(uncertainCreates.value[swapId])
+}
+
+function uncertainEntry(swapId: string): UncertainCreateEntry | null {
+  return uncertainCreates.value[swapId] ?? null
+}
+
+function uncertainSince(swapId: string): number {
+  return uncertainCreates.value[swapId]?.at ?? 0
+}
+
+function markCreateUncertain(swapId: string, opts?: {unsettled?: boolean; hash?: string}) {
+  const prev = uncertainCreates.value[swapId]
+  const entry: UncertainCreateEntry = {
+    at: Date.now(),
+    ...(opts?.unsettled ? {unsettled: true} : {}),
+    ...(opts?.hash || prev?.hash ? {hash: opts?.hash || prev?.hash} : {}),
+  }
+  const next = {...uncertainCreates.value, [swapId]: entry}
+  uncertainCreates.value = next
+  saveUncertain(next)
+}
+
+function clearCreateUncertain(swapId: string) {
+  if (!uncertainCreates.value[swapId]) return
+  const next = {...uncertainCreates.value}
+  delete next[swapId]
+  uncertainCreates.value = next
+  saveUncertain(next)
+}
+
+function hasPendingLateCreate(swapId: string): boolean {
+  return pendingLateCreates.value[swapId] === true
+}
+
+function setPendingLateCreate(swapId: string, pending: boolean) {
+  if (pending) {
+    pendingLateCreates.value = {...pendingLateCreates.value, [swapId]: true}
+  } else if (pendingLateCreates.value[swapId]) {
+    const next = {...pendingLateCreates.value}
+    delete next[swapId]
+    pendingLateCreates.value = next
+  }
+}
 
 /**
  * Bumped whenever the wallet tells us something about itself has changed.
@@ -209,11 +322,14 @@ export function useZenonWallet() {
     return {address: address.value, chainId: chainId.value, nodeUrl: nodeUrl.value}
   }
 
-  async function send(block: ZenonAccountBlock): Promise<ZenonSendResult> {
+  async function send(
+    block: ZenonAccountBlock,
+    opts?: {timeoutMs?: number},
+  ): Promise<ZenonSendResult> {
     error.value = ''
     sending.value = true
     try {
-      return await sendAccountBlock(block)
+      return await sendAccountBlock(block, opts)
     } catch (err) {
       error.value = err instanceof Error ? err.message : String(err)
       throw err
@@ -238,6 +354,13 @@ export function useZenonWallet() {
     sending: readonly(sending),
     error: readonly(error),
     epoch: readonly(epoch),
+    isCreateUncertain,
+    uncertainEntry,
+    uncertainSince,
+    markCreateUncertain,
+    clearCreateUncertain,
+    hasPendingLateCreate,
+    setPendingLateCreate,
     identity,
     connect,
     forget,

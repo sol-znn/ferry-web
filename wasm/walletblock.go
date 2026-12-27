@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -230,6 +231,11 @@ func planCreate(ctx context.Context, mgr *Manager, sw *Swap, from string, mom *z
 		return fmt.Errorf("this swap already has a Zenon HTLC (%s). Creating a second one would "+
 			"lock a second lot of ZNN that only expiry can return", sw.Zenon.HtlcID)
 	}
+	if sw.Zenon.CreatePendingAt != nil {
+		return errors.New("a previous HTLC create for this swap has an unknown outcome. Search " +
+			"the Zenon chain for your HTLC first before creating another, because signing twice " +
+			"locks a second lot of ZNN under the same hashlock")
+	}
 	// The counterparty's Bitcoin contract is what the Zenon expiry has to be
 	// ordered against, and it is also the thing that has to be audited before
 	// any ZNN moves. Both are the same precondition.
@@ -282,6 +288,24 @@ func planCreate(ctx context.Context, mgr *Manager, sw *Swap, from string, mom *z
 			"computed from the Bitcoin contract's locktime, so refresh the swap first")
 	}
 	expiration := mom.Timestamp + int64(sw.Zenon.ExpirationSeconds)
+	nowUnix := time.Now().UTC().Unix()
+	maxFromMom := mom.Timestamp + int64(MaxZenonCreateLock/time.Second)
+	maxFromClock := nowUnix + int64(MaxZenonCreateLock/time.Second)
+	if expiration > maxFromMom || expiration > maxFromClock {
+		return fmt.Errorf("an HTLC created now would expire at %s, more than %s from now "+
+			"(or from the latest momentum time %s); refusing to lock your ZNN for that long",
+			utcTime(expiration), MaxZenonCreateLock, utcTime(mom.Timestamp))
+	}
+	if sw.LockTime > 0 && sw.LockTime > nowUnix+int64(MaxCounterpartyLock/time.Second) {
+		return fmt.Errorf("the counterparty's Bitcoin locktime (%s) is more than %s away; "+
+			"refusing to lock your ZNN against an excessive timelock",
+			utcTime(sw.LockTime), MaxCounterpartyLock)
+	}
+	if expiration > nowUnix+int64(longLockWarnThreshold/time.Second) {
+		plan.Warnings = append(plan.Warnings, fmt.Sprintf(
+			"This HTLC locks your ZNN until %s (%s from now), longer than the usual 48h.",
+			utcTime(expiration), time.Duration(expiration-nowUnix)*time.Second))
+	}
 	want := zenonVerifyParams(sw)
 	if want.MaxExpiration > 0 && expiration > want.MaxExpiration {
 		return fmt.Errorf("an HTLC created now would expire at %s, and this leg is the "+
@@ -581,6 +605,14 @@ func handleWalletSent(ctx context.Context, a *API, body []byte) (any, error) {
 	// the only record of what the wallet actually did.
 	mismatch := diffSignedBlock(req.Proposed, req.Signed)
 	if len(mismatch) > 0 {
+		if req.Action == "create" {
+			now := time.Now().UTC()
+			sw.Zenon.CreatePendingAt = &now
+			sw.Zenon.CreatePendingUnsettled = false
+			if hash != "" {
+				sw.Zenon.CreatePendingHash = hash
+			}
+		}
 		sw.log("WARNING: the wallet published %s, but it is not the block this page built: %s",
 			orElse(hash, "a block"), strings.Join(mismatch, "; "))
 		if signer, ok := req.Signed["address"].(string); ok && signer != "" {
@@ -624,6 +656,9 @@ func handleWalletSent(ctx context.Context, a *API, body []byte) (any, error) {
 		// Recording it asserts nothing about it. Verified stays false until the
 		// chain agrees, and the pending reason goes where the card's badge reads it.
 		sw.Zenon.HtlcID = hash
+		sw.Zenon.CreatePendingAt = nil
+		sw.Zenon.CreatePendingUnsettled = false
+		sw.Zenon.CreatePendingHash = ""
 		sw.log("the wallet published an htlc.create as transaction %s", hash)
 		if err := a.Store.Save(sw); err != nil {
 			return nil, err
@@ -768,4 +803,200 @@ func checkFundingOnChain(ctx context.Context, backend chain.Backend, sw *Swap, m
 			depth, minDepth, plural(int(minDepth)))
 	}
 	return nil
+}
+
+// createPendingMinWait is how long after an uncertain create outcome settles
+// before an empty Zenon chain search may clear CreatePendingAt. A freshly
+// published account block takes a couple of momentums (~20-40s) to appear on
+// chain, so clearing immediately on an empty search could allow a second create
+// while the first is still confirming.
+//
+// createPendingUnsettledWait applies when the Syrius approval window may still
+// be open (for example after a timeout or a page reload mid-send): it covers
+// the 10-minute wallet send timeout plus the 60s confirmation margin.
+const (
+	createPendingMinWait       = 60 * time.Second
+	createPendingUnsettledWait = 11 * time.Minute
+)
+
+// handleZenonCreatePending claims, updates on settlement, or clears (only on a
+// definite pre-send decline) that an htlc.Create wallet request is in flight or
+// had an unknown outcome.
+//
+// A pre-send claim refuses if HtlcID is already recorded or another create is
+// already pending (and relies on optimistic concurrency in Store.Save so two
+// concurrent tabs cannot both claim).
+func handleZenonCreatePending(_ context.Context, a *API, body []byte) (any, error) {
+	var req struct {
+		ID                   string `json:"id"`
+		ClearDefiniteNotSent bool   `json:"clearDefiniteNotSent,omitempty"`
+		Settle               bool   `json:"settle,omitempty"`
+		Unsettled            bool   `json:"unsettled,omitempty"`
+		Hash                 string `json:"hash,omitempty"`
+	}
+	if err := decode(body, &req); err != nil {
+		return nil, err
+	}
+	sw, err := a.Store.Load(req.ID)
+	if err != nil {
+		return nil, err
+	}
+	if !sw.ZenonHtlcIsOurs() {
+		return nil, errors.New("only the side creating the Zenon HTLC tracks pending creates")
+	}
+	switch {
+	case req.ClearDefiniteNotSent:
+		if sw.Zenon.CreatePendingHash != "" {
+			return nil, fmt.Errorf("cannot clear pending create: Syrius already reported published block %s",
+				sw.Zenon.CreatePendingHash)
+		}
+		sw.Zenon.CreatePendingAt = nil
+		sw.Zenon.CreatePendingUnsettled = false
+		sw.Zenon.CreatePendingHash = ""
+	case req.Settle:
+		if sw.Zenon.HtlcID != "" {
+			return map[string]any{"swap": view(sw)}, nil
+		}
+		now := time.Now().UTC()
+		sw.Zenon.CreatePendingAt = &now
+		sw.Zenon.CreatePendingUnsettled = req.Unsettled
+		if h := strings.TrimSpace(req.Hash); h != "" {
+			sw.Zenon.CreatePendingHash = h
+		}
+	default:
+		if sw.Zenon.HtlcID != "" {
+			return nil, fmt.Errorf("this swap already has Zenon HTLC %s; refusing to create a second one",
+				sw.Zenon.HtlcID)
+		}
+		if sw.Zenon.CreatePendingAt != nil {
+			return nil, errors.New("a Zenon HTLC create for this swap is already in flight or has an " +
+				"unknown outcome; search the chain first rather than sending a second create")
+		}
+		now := time.Now().UTC()
+		sw.Zenon.CreatePendingAt = &now
+		sw.Zenon.CreatePendingUnsettled = true
+	}
+	if err := a.Store.Save(sw); err != nil {
+		return nil, err
+	}
+	return map[string]any{"swap": view(sw)}, nil
+}
+
+// handleZenonCheckPending queries the Zenon chain after an uncertain create.
+// If any matching HTLC create exists on the creator's chain, it adopts/reports
+// it (never clearing unless adopted). If Syrius already returned a published
+// block hash (CreatePendingHash), an empty search on SelfAddress never clears
+// the guard. Otherwise clearing requires BOTH the post-settlement wait (60s,
+// or 11m while unsettled) AND a current Zenon frontier momentum timestamp at or
+// past CreatePendingAt + wait, so a lagging node cannot falsely clear the guard.
+func handleZenonCheckPending(ctx context.Context, a *API, body []byte) (any, error) {
+	var req struct {
+		ID       string   `json:"id"`
+		Settings Settings `json:"settings"`
+	}
+	mgr, err := withManager(a, body, &req, func(r *struct {
+		ID       string   `json:"id"`
+		Settings Settings `json:"settings"`
+	}) Settings {
+		return r.Settings
+	})
+	if err != nil {
+		return nil, err
+	}
+	sw, err := a.Store.Load(req.ID)
+	if err != nil {
+		return nil, err
+	}
+	if sw.Zenon.HtlcID != "" {
+		if sw.Zenon.CreatePendingAt != nil || sw.Zenon.CreatePendingUnsettled || sw.Zenon.CreatePendingHash != "" {
+			sw.Zenon.CreatePendingAt = nil
+			sw.Zenon.CreatePendingUnsettled = false
+			sw.Zenon.CreatePendingHash = ""
+			_ = a.Store.Save(sw)
+		}
+		return map[string]any{"swap": view(sw), "found": true, "cleared": true}, nil
+	}
+	if mgr.Znn == nil {
+		return nil, errors.New("no Zenon node is set. Open Node settings and give this browser a Zenon JSON-RPC URL it can reach")
+	}
+	creator := strings.TrimSpace(sw.Zenon.SelfAddress)
+	if creator == "" {
+		return nil, errors.New("this swap does not record your Zenon address, so the chain cannot be searched; add your Zenon address or check Syrius history")
+	}
+	candidates, err := mgr.Znn.FindHtlcCreates(ctx, creator, sw.SecretHash, htlcSearchPages, htlcSearchPageSize)
+	if err != nil {
+		return nil, fmt.Errorf("could not read %s's chain from the node: %w", creator, err)
+	}
+	if len(candidates) > 0 {
+		foundSw, info, verr := mgr.FindZenonHtlc(ctx, req.ID)
+		if foundSw != nil {
+			adopted := foundSw.Zenon.HtlcID != ""
+			resp := map[string]any{"swap": view(foundSw), "htlc": info, "found": true, "cleared": adopted}
+			if verr != nil {
+				resp["error"] = verr.Error()
+			}
+			return resp, nil
+		}
+		errText := "matching HTLC create transaction found on chain, but could not be verified yet; do not create another"
+		if verr != nil {
+			errText = verr.Error()
+		}
+		return map[string]any{"swap": view(sw), "found": true, "cleared": false, "error": errText}, nil
+	}
+	if sw.Zenon.CreatePendingHash != "" {
+		return map[string]any{
+			"swap":    view(sw),
+			"found":   false,
+			"cleared": false,
+			"error": fmt.Sprintf("Syrius already reported published block %s, which could not be "+
+				"recorded onto this swap (for example because a different account signed it). "+
+				"Inspect transaction %s on a Zenon explorer or in Syrius history — do not create "+
+				"a second HTLC unless you have confirmed it did not lock funds.",
+				sw.Zenon.CreatePendingHash, sw.Zenon.CreatePendingHash),
+		}, nil
+	}
+	if sw.Zenon.CreatePendingAt != nil {
+		minWait := createPendingMinWait
+		if sw.Zenon.CreatePendingUnsettled {
+			minWait = createPendingUnsettledWait
+		}
+		if elapsed := time.Since(*sw.Zenon.CreatePendingAt); elapsed < minWait {
+			waitSecs := int(math.Ceil((minWait - elapsed).Seconds()))
+			return map[string]any{
+				"swap":        view(sw),
+				"found":       false,
+				"cleared":     false,
+				"waitSeconds": waitSecs,
+				"unsettled":   sw.Zenon.CreatePendingUnsettled,
+			}, nil
+		}
+		mom, merr := mgr.Znn.FrontierMomentum(ctx)
+		if merr != nil {
+			return nil, fmt.Errorf("could not read Zenon frontier momentum to confirm the node is synced: %w", merr)
+		}
+		if mom == nil || mom.Timestamp <= 0 {
+			return nil, errors.New("the Zenon node returned no frontier momentum timestamp; cannot confirm the chain search is current")
+		}
+		needTip := sw.Zenon.CreatePendingAt.Unix() + int64(minWait/time.Second)
+		if mom.Timestamp < needTip {
+			behindSecs := int(needTip - mom.Timestamp)
+			return map[string]any{
+				"swap":        view(sw),
+				"found":       false,
+				"cleared":     false,
+				"waitSeconds": behindSecs,
+				"unsettled":   sw.Zenon.CreatePendingUnsettled,
+				"error": fmt.Sprintf("your Zenon node is behind (%s, need at least %s to confirm "+
+					"nothing landed after the pending create); wait for it to sync or switch to a "+
+					"current node before searching again",
+					utcTime(mom.Timestamp), utcTime(needTip)),
+			}, nil
+		}
+		sw.Zenon.CreatePendingAt = nil
+		sw.Zenon.CreatePendingUnsettled = false
+		if err := a.Store.Save(sw); err != nil {
+			return nil, err
+		}
+	}
+	return map[string]any{"swap": view(sw), "found": false, "cleared": true}, nil
 }

@@ -221,6 +221,26 @@ type ZenonLeg struct {
 	// useAutoRefresh asking.
 	VerifyPending bool `json:"verifyPending,omitempty"`
 
+	// CreatePendingAt records that this browser handed an htlc.Create block to
+	// Syrius whose outcome has not yet been confirmed (either in flight, timed
+	// out, returned without a hash, rejected ambiguously, or failed post-send
+	// verification). Re-stamped when an uncertain outcome settles so time spent
+	// inside the wallet prompt does not eat into the post-settlement wait.
+	// Persisted on the swap so a page reload or Auto Mode cannot double-lock
+	// ZNN under the same hashlock before a current chain check confirms nothing
+	// landed.
+	CreatePendingAt *time.Time `json:"createPendingAt,omitempty"`
+	// CreatePendingUnsettled is true while the Syrius approval window may still
+	// be open (during send, after a timeout with an unsettled promise, or after
+	// a tab reload mid-send). Requires waiting out the full wallet send timeout
+	// plus confirmation margin before an empty chain search may clear the guard.
+	CreatePendingUnsettled bool `json:"createPendingUnsettled,omitempty"`
+	// CreatePendingHash records a block hash that Syrius actually reported as
+	// published when handleWalletSent refused to attach it (for example after
+	// an account switch in the approval window). When non-empty, an empty chain
+	// search on SelfAddress never clears CreatePendingAt.
+	CreatePendingHash string `json:"createPendingHash,omitempty"`
+
 	// UnlockHash is the transaction this browser published to unlock the
 	// counterparty's HTLC and take its ZNN.
 	//
@@ -557,6 +577,8 @@ func (s *Swap) ContractCommitted() (bool, string) {
 		return true, "a refund of it has been pre-signed"
 	case strings.TrimSpace(s.Zenon.HtlcID) != "":
 		return true, "a Zenon HTLC exists against its locktime"
+	case s.Zenon.CreatePendingAt != nil:
+		return true, "a Zenon HTLC create is already in flight or pending against its locktime"
 	case s.State != StateDraft && s.State != StateAwaitingFunding:
 		return true, "the swap is past waiting for funding"
 	}

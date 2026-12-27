@@ -161,6 +161,66 @@ func NewPostID() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
+// Bounds enforced on inbound board events and post fields so one stranger's
+// malformed or bloated relay event cannot tie up the WASM module and its global
+// Web Lock in JSON unmarshalling or repeated ECDSA/taproot key recovery.
+const (
+	maxPostContentBytes     = 8192
+	maxPresenceContentBytes = 256
+	maxTakeContentBytes     = 8192
+	maxPostTags             = 32
+	maxPostTagElems         = 8
+	maxPostTagBytes         = 2048
+	maxPostProofs           = 2
+	maxPostZenonAmtLen      = 40
+	maxPostBtcAddrLen       = 128
+	maxPostZnnAddrLen       = 64
+	maxPostTokenLen         = 64
+	maxProofSchemeLen       = 32
+	maxProofPubKeyLen       = 130
+	maxProofSigLen          = 256
+)
+
+// checkEventBounds refuses oversized Nostr event payloads and tag arrays
+// BEFORE verifyEvent runs SHA-256 / JSON serialisation / Schnorr verification
+// under the shared WASM lock.
+func checkEventBounds(ev *NostrEvent, kindName string, maxContent int) error {
+	if ev == nil {
+		return fmt.Errorf("missing %s event", kindName)
+	}
+	if len(ev.ID) > 64 {
+		return fmt.Errorf("%s event id is %d characters and the limit is 64", kindName, len(ev.ID))
+	}
+	if len(ev.PubKey) > 64 {
+		return fmt.Errorf("%s event pubkey is %d characters and the limit is 64", kindName, len(ev.PubKey))
+	}
+	if len(ev.Sig) > 128 {
+		return fmt.Errorf("%s event signature is %d characters and the limit is 128", kindName, len(ev.Sig))
+	}
+	if len(ev.Content) > maxContent {
+		return fmt.Errorf("%s payload is %d bytes and the limit is %d",
+			kindName, len(ev.Content), maxContent)
+	}
+	if len(ev.Tags) > maxPostTags {
+		return fmt.Errorf("%s event has %d tags and the limit is %d",
+			kindName, len(ev.Tags), maxPostTags)
+	}
+	tagBytes := 0
+	for _, tag := range ev.Tags {
+		if len(tag) > maxPostTagElems {
+			return fmt.Errorf("%s tag has %d elements and the limit is %d",
+				kindName, len(tag), maxPostTagElems)
+		}
+		for _, elem := range tag {
+			tagBytes += len(elem)
+			if tagBytes > maxPostTagBytes {
+				return fmt.Errorf("%s tags exceed %d bytes", kindName, maxPostTagBytes)
+			}
+		}
+	}
+	return nil
+}
+
 // validate refuses a post that could not describe a trade.
 //
 // Run on the way OUT as well as on the way in, and that is deliberate: a post
@@ -218,21 +278,71 @@ func (p BoardPost) validate() error {
 	if strings.TrimSpace(p.ZenonAmt) == "" {
 		return errors.New("a board post needs a Zenon amount — it is half the trade")
 	}
+	if len(p.ZenonAmt) > maxPostZenonAmtLen {
+		return fmt.Errorf("that Zenon amount is %d characters and the limit is %d",
+			len(p.ZenonAmt), maxPostZenonAmtLen)
+	}
 	if normalDecimal(p.ZenonAmt) == "" || strings.ContainsAny(p.ZenonAmt, "-eE") {
 		return fmt.Errorf("%q is not a Zenon amount this can read", p.ZenonAmt)
+	}
+	if len(p.ZenonToken) > maxPostTokenLen {
+		return fmt.Errorf("that Zenon token is %d characters and the limit is %d",
+			len(p.ZenonToken), maxPostTokenLen)
 	}
 	if p.ZenonToken != "" {
 		if _, err := znn.ParseTokenStandard(p.ZenonToken); err != nil {
 			return err
 		}
 	}
+	if len(p.BtcAddr) > maxPostBtcAddrLen {
+		return fmt.Errorf("that Bitcoin address is %d characters and the limit is %d",
+			len(p.BtcAddr), maxPostBtcAddrLen)
+	}
+	if len(p.ZnnAddr) > maxPostZnnAddrLen {
+		return fmt.Errorf("that Zenon address is %d characters and the limit is %d",
+			len(p.ZnnAddr), maxPostZnnAddrLen)
+	}
 	if p.ZnnAddr != "" {
 		if _, err := znn.ParseAddress(p.ZnnAddr); err != nil {
 			return err
 		}
 	}
-	if p.LockHours < 0 || p.LockHours > 720 {
-		return errors.New("a lock of more than 30 days is not a swap, it is a donation")
+	if len(p.Proofs) > maxPostProofs {
+		return fmt.Errorf("a board post carries %d proofs and the limit is %d",
+			len(p.Proofs), maxPostProofs)
+	}
+	seenSchemes := make(map[string]bool, len(p.Proofs))
+	for _, pr := range p.Proofs {
+		if pr.Scheme == "" || len(pr.Scheme) > maxProofSchemeLen {
+			return fmt.Errorf("a proof scheme must be 1..%d characters", maxProofSchemeLen)
+		}
+		if seenSchemes[pr.Scheme] {
+			return fmt.Errorf("a board post carries more than one %q proof", pr.Scheme)
+		}
+		seenSchemes[pr.Scheme] = true
+		if len(pr.Address) > maxPostBtcAddrLen {
+			return fmt.Errorf("a proof address is %d characters and the limit is %d",
+				len(pr.Address), maxPostBtcAddrLen)
+		}
+		if len(pr.PubKey) > maxProofPubKeyLen {
+			return fmt.Errorf("a proof public key is %d characters and the limit is %d",
+				len(pr.PubKey), maxProofPubKeyLen)
+		}
+		if len(pr.Sig) > maxProofSigLen {
+			return fmt.Errorf("a proof signature is %d characters and the limit is %d",
+				len(pr.Sig), maxProofSigLen)
+		}
+	}
+	// Open posts must fit within maxLockHours so counterparties' AuditContract
+	// will accept the advertised lock. Void/done replacements allow up to the
+	// historical 720h ceiling so pre-upgrade posts with longer locks can still
+	// be withdrawn cleanly.
+	maxLock := maxLockHours
+	if p.Status == StatusVoid || p.Status == StatusDone {
+		maxLock = 720
+	}
+	if p.LockHours < 0 || p.LockHours > maxLock {
+		return fmt.Errorf("a lock of more than %d hours exceeds what counterparties will accept", maxLock)
 	}
 	// Bounded so one post cannot be used to push a megabyte through every relay
 	// on the list. Generous enough for a real note and nothing like enough for
@@ -407,6 +517,10 @@ func SealPostAfter(identity *BoardIdentity, post BoardPost, notBefore int64) (*N
 	if err != nil {
 		return nil, err
 	}
+	if len(content) > maxPostContentBytes {
+		return nil, fmt.Errorf("encoded board post is %d bytes and the limit is %d",
+			len(content), maxPostContentBytes)
+	}
 	createdAt := time.Now().Unix()
 	if createdAt <= notBefore {
 		createdAt = notBefore + 1
@@ -496,6 +610,9 @@ type Listing struct {
 // a bad proof means an unverified post, not an invalid one, and hiding it would
 // hide the evidence that somebody is claiming an address they do not hold.
 func ReadPost(ev *NostrEvent, network string, now time.Time) (*Listing, error) {
+	if err := checkEventBounds(ev, "board post", maxPostContentBytes); err != nil {
+		return nil, err
+	}
 	if err := verifyEvent(ev); err != nil {
 		return nil, err
 	}
@@ -647,6 +764,9 @@ type Seen struct {
 // read as online for an hour. See PresenceSkew for why that is refused rather
 // than clamped.
 func ReadPresence(ev *NostrEvent, network string, now time.Time) (*Seen, error) {
+	if err := checkEventBounds(ev, "presence beat", maxPresenceContentBytes); err != nil {
+		return nil, err
+	}
 	if err := verifyEvent(ev); err != nil {
 		return nil, err
 	}
@@ -750,13 +870,13 @@ func (t Take) validate() error {
 	if t.Version != 1 {
 		return fmt.Errorf("this is a version %d take and this build reads version 1", t.Version)
 	}
-	if t.PostID == "" {
+	if t.PostID == "" || len(t.PostID) > 64 {
 		return errors.New("a take has to name the post it is taking")
 	}
 	// Normalised and length-checked here rather than at join time, so a take
 	// carrying half a code is refused at the door instead of opening a room
 	// nobody is in.
-	if len(NormalizeSessionCode(t.Code)) < 16 {
+	if len(t.Code) > 128 || len(NormalizeSessionCode(t.Code)) < 16 {
 		return errors.New("that take carries no usable session code")
 	}
 	if t.AmountSats < 0 {
@@ -837,6 +957,10 @@ func SealTake(identity *BoardIdentity, authorPubKey string, take Take) (*NostrEv
 	if err != nil {
 		return nil, err
 	}
+	if len(content) > maxTakeContentBytes {
+		return nil, fmt.Errorf("encoded board take is %d bytes and the limit is %d",
+			len(content), maxTakeContentBytes)
+	}
 	ev := &NostrEvent{
 		CreatedAt: time.Now().Unix(),
 		Kind:      takeKind,
@@ -874,6 +998,9 @@ type InboundTake struct {
 // event fails as a bad signature rather than as an undecryptable one -- which
 // are different problems and would send somebody looking in different places.
 func OpenTake(identity *BoardIdentity, ev *NostrEvent) (*InboundTake, error) {
+	if err := checkEventBounds(ev, "board take", maxTakeContentBytes); err != nil {
+		return nil, err
+	}
 	if err := verifyEvent(ev); err != nil {
 		return nil, err
 	}

@@ -1012,3 +1012,185 @@ func TestBoardTimesMustBePlausible(t *testing.T) {
 		t.Errorf("a post created before the board existed was accepted: %v", err)
 	}
 }
+
+// Inbound board events and posts are bounded before signature/JSON/ECDSA work
+// so one stranger's bloated post cannot monopolise the WASM module lock.
+func TestReadPostAndValidateEnforceBounds(t *testing.T) {
+	// 1. ReadPost refuses oversized content and tag bloat BEFORE verifyEvent.
+	if _, err := ReadPost(nil, "mainnet", time.Now()); err == nil {
+		t.Fatal("ReadPost accepted nil event")
+	}
+	hugeContent := &NostrEvent{
+		Kind:    boardKind,
+		Content: strings.Repeat("a", maxPostContentBytes+1),
+	}
+	if _, err := ReadPost(hugeContent, "mainnet", time.Now()); err == nil || !strings.Contains(err.Error(), "payload") {
+		t.Fatalf("ReadPost did not refuse oversized content before verifyEvent: %v", err)
+	}
+	manyTags := &NostrEvent{
+		Kind:    boardKind,
+		Content: "{}",
+		Tags:    make([][]string, maxPostTags+1),
+	}
+	if _, err := ReadPost(manyTags, "mainnet", time.Now()); err == nil || !strings.Contains(err.Error(), "tags") {
+		t.Fatalf("ReadPost did not refuse excessive tags: %v", err)
+	}
+	wideTag := &NostrEvent{
+		Kind:    boardKind,
+		Content: "{}",
+		Tags:    [][]string{make([]string, maxPostTagElems+1)},
+	}
+	if _, err := ReadPost(wideTag, "mainnet", time.Now()); err == nil || !strings.Contains(err.Error(), "elements") {
+		t.Fatalf("ReadPost did not refuse wide tag: %v", err)
+	}
+	bigTagVal := &NostrEvent{
+		Kind:    boardKind,
+		Content: "{}",
+		Tags:    [][]string{{"d", strings.Repeat("x", maxPostTagBytes+1)}},
+	}
+	if _, err := ReadPost(bigTagVal, "mainnet", time.Now()); err == nil || !strings.Contains(err.Error(), "exceed") {
+		t.Fatalf("ReadPost did not refuse oversized tag bytes: %v", err)
+	}
+
+	// 2. BoardPost.validate caps proofs count, duplicate schemes, and field lengths.
+	for name, breakIt := range map[string]func(*BoardPost){
+		"too many proofs": func(p *BoardPost) {
+			p.Proofs = []WalletProof{
+				{Scheme: ProofBTC, Address: "bc1q", Sig: "aa"},
+				{Scheme: ProofZNN, Address: "z1q", Sig: "bb"},
+				{Scheme: "extra", Address: "x", Sig: "cc"},
+			}
+		},
+		"duplicate proof scheme": func(p *BoardPost) {
+			p.Proofs = []WalletProof{
+				{Scheme: ProofBTC, Address: "bc1q", Sig: "aa"},
+				{Scheme: ProofBTC, Address: "bc1q", Sig: "bb"},
+			}
+		},
+		"empty proof scheme": func(p *BoardPost) {
+			p.Proofs = []WalletProof{{Scheme: "", Address: "bc1q", Sig: "aa"}}
+		},
+		"overlong proof sig": func(p *BoardPost) {
+			p.Proofs = []WalletProof{{Scheme: ProofBTC, Address: "bc1q", Sig: strings.Repeat("A", maxProofSigLen+1)}}
+		},
+		"overlong proof pubkey": func(p *BoardPost) {
+			p.Proofs = []WalletProof{{Scheme: ProofZNN, Address: "z1q", PubKey: strings.Repeat("a", maxProofPubKeyLen+1)}}
+		},
+		"overlong proof address": func(p *BoardPost) {
+			p.Proofs = []WalletProof{{Scheme: ProofBTC, Address: strings.Repeat("a", maxPostBtcAddrLen+1)}}
+		},
+		"overlong zenonAmt": func(p *BoardPost) {
+			p.ZenonAmt = strings.Repeat("1", maxPostZenonAmtLen+1)
+		},
+		"overlong btcAddr": func(p *BoardPost) {
+			p.BtcAddr = strings.Repeat("a", maxPostBtcAddrLen+1)
+		},
+		"lockHours above maxLockHours": func(p *BoardPost) {
+			p.LockHours = maxLockHours + 1
+		},
+		"lockHours 720 refused": func(p *BoardPost) {
+			p.LockHours = 720
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			post := samplePost("abcd1234")
+			breakIt(&post)
+			if err := post.validate(); err == nil {
+				t.Fatalf("validate() accepted %s", name)
+			}
+		})
+	}
+
+	// 3. Valid worst-case escaped notes (500 '&', '<', '\n') with both proofs
+	//    round-trip cleanly through SealPost -> ReadPost, and lockHours=maxLockHours
+	//    is accepted.
+	id := testIdentity(t)
+	for name, note := range map[string]string{
+		"plain":   strings.Repeat("a", 500),
+		"amp":     strings.Repeat("&", 500),
+		"newline": strings.Repeat("\n", 500),
+		"lt":      strings.Repeat("<", 500),
+	} {
+		t.Run("roundtrip/"+name, func(t *testing.T) {
+			p := samplePost("abcd1234")
+			p.LockHours = maxLockHours
+			p.Note = note
+			p.BtcAddr = "bcrt1p" + strings.Repeat("q", 58)
+			p.ZnnAddr = "z1qq6eg8n43g032hanpsfp02qcdmv7zfj3y2lt5d"
+			p.Proofs = []WalletProof{
+				{Scheme: ProofBTC, Address: p.BtcAddr, Sig: strings.Repeat("A", 88)},
+				{Scheme: ProofZNN, Address: p.ZnnAddr, PubKey: strings.Repeat("a", 64), Sig: strings.Repeat("a", 128)},
+			}
+			ev, err := SealPost(id, p)
+			if err != nil {
+				t.Fatalf("SealPost(%s): %v", name, err)
+			}
+			if _, err := ReadPost(ev, p.Network, time.Now()); err != nil {
+				t.Fatalf("ReadPost(%s) refused post SealPost produced (%d bytes): %v", name, len(ev.Content), err)
+			}
+		})
+	}
+
+	// 4. ReadPresence and OpenTake enforce event bounds BEFORE verifyEvent so
+	//    multi-megabyte payloads and bloated tag arrays are rejected immediately.
+	hugePresence := &NostrEvent{
+		Kind:    presenceKind,
+		Tags:    [][]string{{"d", presenceSlot}, {"x", strings.Repeat("y", 4<<20)}},
+		Content: strings.Repeat("z", maxPresenceContentBytes+1),
+	}
+	if _, err := ReadPresence(hugePresence, "mainnet", time.Now()); err == nil || !strings.Contains(err.Error(), "payload") {
+		t.Fatalf("ReadPresence did not reject oversized payload before verifyEvent: %v", err)
+	}
+	hugePresenceTags := &NostrEvent{
+		Kind:    presenceKind,
+		Tags:    [][]string{{"d", presenceSlot}, {"x", strings.Repeat("y", maxPostTagBytes+1)}},
+		Content: `{"v":1,"network":"mainnet"}`,
+	}
+	if _, err := ReadPresence(hugePresenceTags, "mainnet", time.Now()); err == nil || !strings.Contains(err.Error(), "exceed") {
+		t.Fatalf("ReadPresence did not reject oversized tags before verifyEvent: %v", err)
+	}
+	hugeTake := &NostrEvent{
+		Kind:    takeKind,
+		Tags:    [][]string{{"p", id.PubKey}},
+		Content: strings.Repeat("A", maxTakeContentBytes+1),
+	}
+	if _, err := OpenTake(id, hugeTake); err == nil || !strings.Contains(err.Error(), "payload") {
+		t.Fatalf("OpenTake did not reject oversized payload before verifyEvent: %v", err)
+	}
+	hugeTakeTags := &NostrEvent{
+		Kind:    takeKind,
+		Tags:    [][]string{{"p", id.PubKey}, {"x", strings.Repeat("y", maxPostTagBytes+1)}},
+		Content: "short",
+	}
+	if _, err := OpenTake(id, hugeTakeTags); err == nil || !strings.Contains(err.Error(), "exceed") {
+		t.Fatalf("OpenTake did not reject oversized tags before verifyEvent: %v", err)
+	}
+	// Oversized ID, PubKey, or Sig are rejected in checkEventBounds before verifyEvent.
+	for name, bad := range map[string]*NostrEvent{
+		"oversized id":     {Kind: boardKind, ID: strings.Repeat("a", 65), Content: "{}"},
+		"oversized pubkey": {Kind: presenceKind, PubKey: strings.Repeat("b", 65), Content: "{}"},
+		"oversized sig":    {Kind: takeKind, Sig: strings.Repeat("c", 129), Content: "short"},
+	} {
+		if err := checkEventBounds(bad, "test", maxPostContentBytes); err == nil {
+			t.Fatalf("checkEventBounds accepted %s", name)
+		}
+	}
+
+	// 5. Legacy posts with LockHours in (166..720] can still be withdrawn
+	//    (StatusVoid) or marked done (StatusDone), while new StatusOpen posts
+	//    above maxLockHours remain refused.
+	for _, status := range []string{StatusVoid, StatusDone} {
+		for _, hrs := range []int{200, 720} {
+			p := samplePost("abcd1234")
+			p.Status = status
+			p.LockHours = hrs
+			ev, err := SealPost(id, p)
+			if err != nil {
+				t.Fatalf("SealPost(%s, lockHours=%d) refused legacy withdrawal: %v", status, hrs, err)
+			}
+			if _, err := ReadPost(ev, p.Network, time.Now()); err != nil {
+				t.Fatalf("ReadPost(%s, lockHours=%d) refused legacy withdrawal: %v", status, hrs, err)
+			}
+		}
+	}
+}
