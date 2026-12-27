@@ -776,18 +776,15 @@ const autoMayFund = computed(
  * user chose at creation. A swap sitting redeemable-but-not-redeemed is money
  * waiting on somebody to notice a button.
  *
- * It waits for a confirmation, though. A redeem PUBLISHES the preimage, and
- * against a funding still in a mempool that is a trade the other side can undo
- * for free: they replace the payment, keep their Bitcoin, and hold the secret
- * that opens the Zenon leg. One block makes that expensive rather than free. The
- * button beside it stays live and unconditional -- somebody watching a specific
- * swap may have a reason to accept that risk.
- *
- * The amount is not left to judgement the same way. A confirmed payment that is
- * SHORT of what was agreed is not a redeem waiting to happen: revealing the
- * initiator's secret against it hands the counterparty the full Zenon leg for a
- * payment they chose the size of. That gate is canRedeem's, so it holds here
- * and on the button alike, and the engine refuses even if neither did.
+ * It waits for a confirmation, though, and for the engine's redeem gate. A
+ * secret-revealing redeem (the initiator's) PUBLISHES the preimage, and against
+ * an unconfirmed, short, or near/past-locktime funding that is a trade the
+ * counterparty can undo for free: they replace or refund the Bitcoin and still
+ * unlock the Zenon HTLC. That gate lives in Go (Swap.RedeemBlockerAt +
+ * Manager.Redeem) and drives both canRedeem (the manual button and Auto Mode)
+ * and the engine refusal. For a participant whose secret is already public on
+ * Zenon, the manual button stays live while Auto Mode still waits for a
+ * confirmation.
  *
  * Refunding is deliberately absent -- see the note in useAutoMode.
  */

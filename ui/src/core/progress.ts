@@ -64,10 +64,14 @@ export function nextStep(sw: Swap): string {
     return sw.leg === 'send' ? 'Fund the contract' : 'Waiting for them to fund it'
   }
   if (sw.redeemBlockerReason === 'expired') {
-    return 'Bitcoin timelock passed — do not redeem; reclaim your ZNN at expiry'
+    return sw.zenon?.htlcId
+      ? 'Bitcoin timelock passed — do not redeem; reclaim your ZNN at expiry'
+      : 'Bitcoin timelock passed — do not redeem'
   }
   if (sw.redeemBlockerReason === 'near_expiry') {
-    return 'Too close to Bitcoin timelock — do not redeem; reclaim your ZNN at expiry'
+    return sw.zenon?.htlcId
+      ? 'Too close to Bitcoin timelock — do not redeem; reclaim your ZNN at expiry'
+      : 'Too close to Bitcoin timelock — do not redeem'
   }
   // The button this would name is withheld, so naming it would send the user
   // looking for something that is not there. What they are waiting for is a

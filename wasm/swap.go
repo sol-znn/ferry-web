@@ -435,7 +435,7 @@ func (s *Swap) RedeemBlockerAt(now time.Time) (reason, detail string) {
 			lockTime = d.LockTime
 		}
 	}
-	if s.State == StateExpired || (lockTime > 0 && now.Unix() >= lockTime) {
+	if (lockTime > 0 && now.Unix() >= lockTime) || (lockTime == 0 && s.State == StateExpired) {
 		at := "unknown time"
 		if lockTime > 0 {
 			at = time.Unix(lockTime, 0).UTC().Format(time.RFC3339)
@@ -474,12 +474,6 @@ func (s *Swap) RedeemBlockerAt(now time.Time) (reason, detail string) {
 			f.Confirmations, commitConfirmations, plural(commitConfirmations))
 	}
 	return "", ""
-}
-
-// RedeemBlocker reports why a secret-revealing redeem is withheld now, or "".
-func (s *Swap) RedeemBlocker() string {
-	_, detail := s.RedeemBlockerAt(time.Now())
-	return detail
 }
 
 // commitConfirmations is how deep the counterparty's Bitcoin funding has to be

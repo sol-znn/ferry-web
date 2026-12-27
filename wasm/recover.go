@@ -32,6 +32,7 @@ type recoveryFile struct {
 	Network      string `json:"network"`
 	Leg          Leg    `json:"leg"`
 	Role         Role   `json:"role"`
+	AmountSats   int64  `json:"amountSats"`
 	ContractHex  string `json:"contractHex"`
 	ContractAddr string `json:"contractAddr"`
 	LockTime     int64  `json:"lockTime"`
@@ -42,6 +43,7 @@ type recoveryFile struct {
 	Funding *FundingOutput `json:"funding"`
 
 	PresignedRefundHex string `json:"presignedRefundHex"`
+	RedeemTxID         string `json:"redeemTxid"`
 }
 
 // RebuildRequest is one rescue attempt.
@@ -62,11 +64,11 @@ type RebuildRequest struct {
 	// the output pays, the network refuses it. Nothing is lost by trying, but
 	// the user is told rather than left to find out.
 	AllowUnboundFunding bool `json:"allowUnboundFunding"`
-	// AllowPostLocktimeRedeem confirms building a redeem at or near/past the
-	// contract's locktime. Without it Rebuild refuses rather than silently
-	// handing the user a replaceable redeem that publishes their secret into a
-	// refund race.
-	AllowPostLocktimeRedeem bool `json:"allowPostLocktimeRedeem"`
+	// AllowRiskyRedeem confirms building a redeem despite timelock, unconfirmed
+	// funding, or short-funding risks (for example when fee-bumping an already
+	// broadcast redeem, claiming with an already-public preimage, or after the
+	// Zenon HTLC was reclaimed or never created).
+	AllowRiskyRedeem bool `json:"allowRiskyRedeem"`
 }
 
 // RebuildResult is the rebuilt spend plus everything the CLI printed beside it.
@@ -238,42 +240,49 @@ func Rebuild(req RebuildRequest) (*RebuildResult, error) {
 		now := time.Now().Unix()
 		lockUTC := time.Unix(details.LockTime, 0).UTC().Format(time.RFC3339)
 		revealsOwnSecret := rf.Role == RoleInitiator || (rf.Role == "" && rf.SecretHex != "" && secret == "")
-		if now >= details.LockTime {
-			if !req.AllowPostLocktimeRedeem {
-				if revealsOwnSecret {
-					return nil, fmt.Errorf("this contract's timelock (%s) has passed, so the "+
-						"counterparty's refund branch is now open. Broadcasting a redeem carries "+
-						"your secret: the counterparty can replace your redeem with their refund "+
-						"and still unlock your Zenon HTLC. Do NOT redeem while your Zenon HTLC "+
-						"can still be unlocked -- wait for it to expire and reclaim your ZNN. "+
-						"Only if your Zenon HTLC has already been reclaimed or was never created, "+
-						"tick the confirmation box and rebuild", lockUTC)
+		secretAlreadyBroadcast := strings.TrimSpace(rf.RedeemTxID) != ""
+		if secretAlreadyBroadcast {
+			// A redeem was already broadcast, so the secret is already public in
+			// the mempool; never block rebuilding a higher-fee replacement.
+			warning = fmt.Sprintf("FEE-BUMP REPLACEMENT REDEEM: this file records a previously "+
+				"broadcast redeem (%s), so the secret is already public on Bitcoin. Broadcast "+
+				"this replacement at a competitive fee rate so it confirms before the "+
+				"counterparty can refund (timelock %s).", rf.RedeemTxID, lockUTC)
+		} else {
+			var risks []string
+			if now >= details.LockTime {
+				risks = append(risks, fmt.Sprintf("the contract's timelock (%s) has passed, so "+
+					"the counterparty's refund branch is open and can replace a redeem in the mempool", lockUTC))
+			} else if rem := time.Duration(details.LockTime-now) * time.Second; revealsOwnSecret && rem < RedeemSafetyMargin {
+				risks = append(risks, fmt.Sprintf("only %s remain before the contract's timelock (%s), "+
+					"under the %s safety margin needed to confirm before the counterparty can refund",
+					rem.Truncate(time.Minute), lockUTC, RedeemSafetyMargin))
+			}
+			if revealsOwnSecret && !rf.Funding.Confirmed {
+				risks = append(risks, "the funding output in this file was unconfirmed (still in "+
+					"the mempool), where the sender can replace it after reading your secret")
+			}
+			if revealsOwnSecret && rf.AmountSats > 0 && rf.Funding.Value < rf.AmountSats {
+				risks = append(risks, fmt.Sprintf("the funding output holds %d sat against %d sat "+
+					"agreed (short funding)", rf.Funding.Value, rf.AmountSats))
+			}
+			if len(risks) > 0 {
+				summary := strings.Join(risks, "; ")
+				if !req.AllowRiskyRedeem {
+					return nil, fmt.Errorf("redeem withheld: %s. If this redeem would be the first "+
+						"publication of your secret, broadcasting it lets the counterparty unlock "+
+						"your Zenon HTLC while replacing or refunding the Bitcoin -- wait for your "+
+						"Zenon HTLC to expire and reclaim your ZNN instead. Tick the confirmation "+
+						"box and rebuild ONLY if (1) you already broadcast a redeem or the secret "+
+						"is already public (for example fee-bumping a stuck redeem or claiming as "+
+						"the participant), or (2) your Zenon HTLC has already been reclaimed or "+
+						"was never created", summary)
 				}
-				return nil, fmt.Errorf("this contract's timelock (%s) has passed, so the "+
-					"counterparty's refund branch is now open and can replace a redeem in the "+
-					"mempool. If this redeem would be the first publication of your secret, do "+
-					"NOT broadcast it while your Zenon HTLC can still be unlocked -- reclaim your "+
-					"ZNN after expiry instead. To build the redeem anyway, tick the confirmation "+
-					"box and rebuild", lockUTC)
+				warning = fmt.Sprintf("RISKY REDEEM: %s. Broadcasting publishes the secret; only "+
+					"broadcast if the secret is already public (e.g. fee-bumping a stuck redeem "+
+					"or claiming as the participant) or your Zenon HTLC is already reclaimed or "+
+					"was never created.", summary)
 			}
-			warning = fmt.Sprintf("POST-LOCKTIME REDEEM: the contract's timelock (%s) has "+
-				"passed, so the counterparty can replace this redeem with their refund in the "+
-				"mempool. Broadcasting it publishes the secret; do NOT broadcast if your Zenon "+
-				"HTLC can still be unlocked.", lockUTC)
-		} else if rem := time.Duration(details.LockTime-now) * time.Second; revealsOwnSecret && rem < RedeemSafetyMargin {
-			if !req.AllowPostLocktimeRedeem {
-				return nil, fmt.Errorf("only %s remain before the contract's timelock (%s), "+
-					"under the %s safety margin. Broadcasting a redeem now publishes your secret "+
-					"into a mempool race where the counterparty could replace it with a refund "+
-					"and still unlock your Zenon HTLC. Reclaim your Zenon HTLC after expiry "+
-					"instead, or tick the confirmation box if your Zenon HTLC is already "+
-					"reclaimed or was never created",
-					rem.Truncate(time.Minute), lockUTC, RedeemSafetyMargin)
-			}
-			warning = fmt.Sprintf("NEAR-LOCKTIME REDEEM: only %s remain before the contract's "+
-				"timelock (%s). Broadcasting publishes your secret into a mempool race where the "+
-				"counterparty may replace it with a refund and still unlock your Zenon HTLC.",
-				rem.Truncate(time.Minute), lockUTC)
 		}
 		spend, err = BuildRedeem(contract, *rf.Funding, key, p, to, rate, params)
 		if err != nil {

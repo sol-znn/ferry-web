@@ -46,9 +46,9 @@ const allowUnbound = ref(false)
 const unboundRefusal = computed(() =>
   /does not record what the funding output pays/.test(error.value),
 )
-const allowPostLocktimeRedeem = ref(false)
-const postLocktimeRedeemRefusal = computed(() =>
-  /timelock \([^)]+\) has passed|before the contract's timelock/.test(error.value),
+const allowRiskyRedeem = ref(false)
+const riskyRedeemRefusal = computed(() =>
+  /tick the confirmation box and rebuild/i.test(error.value),
 )
 
 const busy = ref(false)
@@ -129,7 +129,7 @@ async function onFile(ev: Event) {
 // Consent is about one file. A different file, loaded or pasted, starts over.
 watch(fileText, () => {
   allowUnbound.value = false
-  allowPostLocktimeRedeem.value = false
+  allowRiskyRedeem.value = false
 })
 
 async function rebuild() {
@@ -143,7 +143,7 @@ async function rebuild() {
       feeRate: Number(feeRate.value || 0),
       secretHex: secretHex.value.trim(),
       allowUnboundFunding: allowUnbound.value,
-      allowPostLocktimeRedeem: allowPostLocktimeRedeem.value,
+      allowRiskyRedeem: allowRiskyRedeem.value,
     })
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
@@ -181,10 +181,11 @@ async function rebuild() {
       <h3 class="text-sm font-semibold">This recovery file holds the REDEEM branch, not a refund</h3>
       <p class="mt-1 text-sm text-muted-foreground">
         Only the counterparty who funded this Bitcoin contract can refund it after its locktime. If
-        you are the initiator and the swap stalled or the Bitcoin locktime has passed,
-        <strong>do not broadcast a redeem while your Zenon HTLC can still be unlocked</strong>
-        &mdash; broadcasting publishes your secret into a refund race. Wait for your Zenon HTLC to
-        expire and reclaim your ZNN instead.
+        you are the initiator and have not redeemed yet,
+        <strong>do not broadcast a redeem</strong> against unconfirmed/short funding or near/after
+        the locktime while your Zenon HTLC can still be unlocked &mdash; wait for your Zenon HTLC to
+        expire and reclaim your ZNN instead. If you <em>already</em> broadcast a redeem and it is
+        stuck at a low fee, your secret is already public: rebuild at a higher fee rate right away.
       </p>
     </div>
     <div v-else class="rounded-lg border border-primary/40 bg-primary/5 p-4">
@@ -345,14 +346,15 @@ async function rebuild() {
         </div>
 
         <label
-          v-if="postLocktimeRedeemRefusal || allowPostLocktimeRedeem"
+          v-if="riskyRedeemRefusal || allowRiskyRedeem"
           class="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/5 p-3 text-sm"
         >
-          <input v-model="allowPostLocktimeRedeem" type="checkbox" class="mt-0.5" />
+          <input v-model="allowRiskyRedeem" type="checkbox" class="mt-0.5" />
           <span>
-            Build the redeem anyway despite the timelock race. I understand that broadcasting a
-            redeem publishes the secret while the counterparty can replace it with their refund, and
-            that my Zenon HTLC has already been reclaimed or was never created.
+            Build the redeem anyway. I understand that broadcasting a redeem publishes the secret,
+            and either (1) I already broadcast a redeem or the secret is already public (e.g.
+            fee-bumping a stuck redeem or claiming as the participant), or (2) my Zenon HTLC has
+            already been reclaimed or was never created.
           </span>
         </label>
 
@@ -383,7 +385,7 @@ async function rebuild() {
           {{ result.action }}
         </Badge>
         <Badge v-if="result.warning" variant="warning">
-          {{ result.action === 'redeem' ? 'timelock race warning' : 'built on an assumption' }}
+          {{ result.action === 'redeem' ? 'redeem warning' : 'built on an assumption' }}
         </Badge>
         <Badge v-if="result.notYet" variant="destructive">
           not valid for another {{ result.notYet }}

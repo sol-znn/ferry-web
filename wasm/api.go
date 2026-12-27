@@ -917,9 +917,14 @@ func handleRecovery(_ context.Context, a *API, body []byte) (any, error) {
 			"  lockTimeUTC passes, the counterparty can replace your redeem with their",
 			"  refund and still unlock your ZNN.",
 			"",
-			"IF THE SWAP STALLED OR lockTimeUTC HAS PASSED:",
+			"IF THE SWAP STALLED OR lockTimeUTC HAS PASSED (AND YOU HAVE NOT REDEEMED):",
 			"  Do NOT use Recover to build a redeem. Wait for your Zenon HTLC to expire",
 			"  and reclaim your ZNN on Zenon instead.",
+			"",
+			"IF YOU ALREADY BROADCAST A REDEEM AND IT IS STUCK AT A LOW FEE:",
+			"  Your secret is already public in the Bitcoin mempool, so do NOT wait --",
+			"  open the Recover page and rebuild at a higher fee rate immediately so it",
+			"  confirms before the counterparty can refund.",
 			"",
 			"TO CLAIM THE BITCOIN BEFORE lockTimeUTC (AGAINST CONFIRMED FULL FUNDING):",
 			"  Open the Recover page and load this file to rebuild and sign a redeem at",
@@ -949,6 +954,7 @@ func handleRecovery(_ context.Context, a *API, body []byte) (any, error) {
 		"createdAt":     sw.CreatedAt,
 		"leg":           sw.Leg,
 		"role":          sw.Role,
+		"amountSats":    sw.AmountSats,
 		"contractHex":   hex.EncodeToString(sw.Contract),
 		"contractAddr":  sw.ContractAddr,
 		"lockTime":      sw.LockTime,
@@ -965,6 +971,9 @@ func handleRecovery(_ context.Context, a *API, body []byte) (any, error) {
 	if sw.RefundTx != nil {
 		rec["presignedRefundHex"] = sw.RefundTx.RawHex
 		rec["presignedRefundTxid"] = sw.RefundTx.TxID
+	}
+	if sw.RedeemTx != nil {
+		rec["redeemTxid"] = sw.RedeemTx.TxID
 	}
 	if sw.Zenon.HtlcID != "" {
 		rec["zenonHtlcId"] = sw.Zenon.HtlcID

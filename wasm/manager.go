@@ -725,10 +725,14 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*Swap, error) {
 			sw.log("timelock reached; the refund transaction can now be broadcast (Bitcoin " +
 				"compares it against the block median time past, which trails real time by " +
 				"about an hour, so the network may refuse it for a little longer)")
+		} else if sw.RedeemRevealsSecret() {
+			sw.log("timelock reached; this contract can now be refunded by the counterparty. " +
+				"Do not redeem -- redeeming would publish your secret into a refund race and let " +
+				"them take both legs. Wait for your Zenon HTLC to expire and reclaim your ZNN instead")
 		} else {
 			sw.log("timelock reached; this contract can now be refunded by the counterparty. " +
-				"Redeeming is still possible but is now a race -- do it immediately or treat " +
-				"the Bitcoin leg as lost and reclaim your Zenon leg instead")
+				"Redeeming is still possible but is now a race -- do it immediately if you already " +
+				"have the preimage, or reclaim your Zenon leg if they never unlocked it")
 		}
 	}
 
@@ -1208,7 +1212,20 @@ func (m *Manager) Redeem(ctx context.Context, id, destAddr string) (*Swap, error
 		}
 	}
 	feeRate, err := backend.FeeRate(ctx, 3)
-	if err != nil {
+	if err != nil || feeRate <= 0 {
+		// Do not silently broadcast a secret-revealing redeem at a 2 sat/vB
+		// fallback: during a fee spike a low-fee redeem can sit unconfirmed
+		// past the locktime after already publishing the secret.
+		if sw.RedeemRevealsSecret() {
+			if err != nil {
+				return nil, fmt.Errorf("not redeeming: could not read a live Bitcoin fee estimate "+
+					"before publishing your secret (%w); retry once the node answers or use the "+
+					"Recover page with an explicit fee rate", err)
+			}
+			return nil, errors.New("not redeeming: Bitcoin node returned no usable fee estimate " +
+				"before publishing your secret; retry once the node answers or use the Recover " +
+				"page with an explicit fee rate")
+		}
 		feeRate = 2.0
 	}
 	spend, err := BuildRedeem(sw.Contract, *sw.Funding, sw.Key, sw.Secret, destAddr, feeRate, params)

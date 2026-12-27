@@ -510,8 +510,10 @@ you can see both halves.
    contract is the _participant's_ leg. **Pass:** autopilot waits until the
    initiator's Zenon HTLC exists and has passed verification before it funds.
 5. **It does not redeem against a mempool.** Fund from the other side and do not
-   mine. **Pass:** the redeem waits for a confirmation, while the manual button
-   beside it stays live.
+   mine. **Pass:** Auto Mode waits for a confirmation; when this side holds its
+   own unpublished secret (initiator receiving BTC), the manual Redeem button is
+   also withheld until the funding is confirmed (while a participant whose
+   secret is already public keeps the manual button live).
 6. **It never refunds.** Let a swap expire with Auto Mode armed. **Pass:** the
    refund button is offered and nothing presses it.
 

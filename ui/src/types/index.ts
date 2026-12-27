@@ -430,9 +430,11 @@ export interface RebuildRequest {
    *  the check cannot run here; a wrong contract yields a transaction the
    *  network refuses, and nothing more. */
   allowUnboundFunding?: boolean
-  /** Confirm building a redeem at or near/past the contract's locktime, after
-   *  Rebuild has explained the refund race and Zenon HTLC risk. */
-  allowPostLocktimeRedeem?: boolean
+  /** Confirm building a redeem despite timelock, unconfirmed-funding, or
+   *  short-funding risks (e.g. fee-bumping an already-broadcast redeem,
+   *  claiming with an already-public preimage, or after the Zenon HTLC was
+   *  reclaimed or never created). */
+  allowRiskyRedeem?: boolean
 }
 
 export interface RebuildResult {
