@@ -398,6 +398,90 @@ func (s *Swap) RedeemHeldForShortFunding() bool {
 	return s.FundingShort() && s.RedeemRevealsSecret()
 }
 
+// RedeemSafetyMargin is the minimum time that must remain before the Bitcoin
+// contract's LockTime for a secret-revealing redeem to be offered or broadcast.
+//
+// Publishing a redeem puts the initiator's secret in the mempool, where the
+// counterparty can immediately use it to unlock the initiator's Zenon HTLC
+// (which outlives LockTime by at least MinLegGap). If the redeem is not mined
+// before median-time-past passes LockTime, the counterparty can replace the
+// sequence-0 redeem with a higher-fee refund and keep both legs. One hour
+// before LockTime -- on top of median-time-past trailing wall-clock time --
+// leaves comfortable confirmation margin while keeping the minimum 2h audited
+// participant contract usable.
+const RedeemSafetyMargin = time.Hour
+
+// RedeemBlockerAt reports why a secret-revealing Bitcoin redeem must be
+// withheld at `now`, returning a short machine-readable reason code and a
+// human explanation, or ("", "") when nothing blocks it.
+//
+// Empty for every shape where redeeming does NOT publish the secret for the
+// first time (for example a participant whose secret already came off the
+// counterparty's Zenon unlock, or a send leg).
+func (s *Swap) RedeemBlockerAt(now time.Time) (reason, detail string) {
+	if !s.RedeemRevealsSecret() {
+		return "", ""
+	}
+	if s.State == StateRedeemed || s.State == StateRefunded {
+		return "spent", "the contract output has already been spent"
+	}
+	f := s.Funding
+	if f == nil {
+		return "unfunded", "their Bitcoin funding has not been seen at the contract yet"
+	}
+	lockTime := s.LockTime
+	if lockTime == 0 && len(s.Contract) > 0 {
+		if d, err := ParseContract(s.Contract); err == nil {
+			lockTime = d.LockTime
+		}
+	}
+	if s.State == StateExpired || (lockTime > 0 && now.Unix() >= lockTime) {
+		at := "unknown time"
+		if lockTime > 0 {
+			at = time.Unix(lockTime, 0).UTC().Format(time.RFC3339)
+		}
+		return "expired", fmt.Sprintf("the Bitcoin contract's timelock (%s) has passed, so the "+
+			"counterparty can refund it now; redeeming would publish your secret and let them "+
+			"unlock your Zenon HTLC while replacing your redeem with their refund. Do not redeem "+
+			"-- wait for your Zenon HTLC to expire and reclaim your ZNN", at)
+	}
+	if lockTime > 0 {
+		rem := time.Duration(lockTime-now.Unix()) * time.Second
+		if rem < RedeemSafetyMargin {
+			return "near_expiry", fmt.Sprintf("only %s remain before the Bitcoin timelock (%s), "+
+				"under the %s safety margin needed to confirm a redeem before the counterparty can "+
+				"refund. Redeeming now risks publishing your secret into a mempool race; let the "+
+				"Bitcoin leg expire and reclaim your Zenon HTLC after its expiry",
+				rem.Truncate(time.Minute),
+				time.Unix(lockTime, 0).UTC().Format(time.RFC3339),
+				RedeemSafetyMargin)
+		}
+	}
+	if f.Value < s.AmountSats {
+		return "short", fmt.Sprintf("the contract holds %d sat but %d sat was agreed, and redeeming "+
+			"it would publish your secret -- which is what lets the counterparty unlock the "+
+			"Zenon leg you lock for them, in full, against a payment they chose to leave short",
+			f.Value, s.AmountSats)
+	}
+	if !f.Confirmed {
+		return "unconfirmed", "their Bitcoin funding is still in the mempool, where the sender " +
+			"can replace it; redeeming now would publish your secret before the payment is mined, " +
+			"letting them replace the funding and unlock your Zenon HTLC"
+	}
+	if f.Confirmations < commitConfirmations {
+		return "confirmations", fmt.Sprintf("their Bitcoin funding has %d of the %d confirmation%s "+
+			"required before publishing your secret",
+			f.Confirmations, commitConfirmations, plural(commitConfirmations))
+	}
+	return "", ""
+}
+
+// RedeemBlocker reports why a secret-revealing redeem is withheld now, or "".
+func (s *Swap) RedeemBlocker() string {
+	_, detail := s.RedeemBlockerAt(time.Now())
+	return detail
+}
+
 // commitConfirmations is how deep the counterparty's Bitcoin funding has to be
 // before this side locks ZNN against it.
 //

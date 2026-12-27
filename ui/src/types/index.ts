@@ -150,6 +150,19 @@ export interface Swap {
    *  Zenon leg for the counterparty. Computed in Go (Swap.RedeemHeldForShortFunding)
    *  so the missing button and the engine's refusal are one rule. */
   redeemHeldForShortFunding?: boolean
+  /** Why a secret-revealing redeem is withheld (expired, near_expiry, short,
+   *  unconfirmed, confirmations, spent, or unfunded), derived in Go
+   *  (Swap.RedeemBlockerAt) so the card, progress line, Auto Mode, and
+   *  Manager.Redeem share one rule. */
+  redeemBlocker?: string
+  redeemBlockerReason?:
+    | 'spent'
+    | 'unfunded'
+    | 'expired'
+    | 'near_expiry'
+    | 'short'
+    | 'unconfirmed'
+    | 'confirmations'
   /** Nothing about the counterparty's Bitcoin funding stands in the way of
    *  this side creating its Zenon HTLC. False only for the participant in a
    *  Bitcoin-initiated swap while that funding is missing, short, unconfirmed
@@ -417,6 +430,9 @@ export interface RebuildRequest {
    *  the check cannot run here; a wrong contract yields a transaction the
    *  network refuses, and nothing more. */
   allowUnboundFunding?: boolean
+  /** Confirm building a redeem at or near/past the contract's locktime, after
+   *  Rebuild has explained the refund race and Zenon HTLC risk. */
+  allowPostLocktimeRedeem?: boolean
 }
 
 export interface RebuildResult {

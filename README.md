@@ -262,11 +262,17 @@ goes quiet has not taken anything from you that a node cannot give back.
    line, already carrying `hashType 1` and the expiry Ferry computed from the
    audited locktime. The commands are off by default now that they are one of
    two ways rather than the only one.
-5. If you hold the secret, redeem the BTC with it once the contract is funded.
-   If you do not, they unlock your Zenon HTLC — which deletes the entry, so the
-   preimage cannot be read off it afterwards. Ferry finds the transaction that
-   removed it and reads the preimage out of that instead; the field to paste one
-   in by hand is still there for when that search comes up empty.
+5. If you hold the secret, redeem the BTC with it only once the funding covers
+   the agreed amount, is **confirmed** on Bitcoin, and leaves enough time before
+   the Bitcoin timelock — redeeming against an unconfirmed or short funding, or
+   once the timelock is near or past, publishes your secret while the sender can
+   still replace or refund the Bitcoin and unlock your Zenon HTLC. Ferry
+   withholds the Redeem button (and Auto Mode waits) until those checks pass.
+   If you do not hold the secret, they unlock your Zenon HTLC — which deletes
+   the entry, so the preimage cannot be read off it afterwards. Ferry finds the
+   transaction that removed it and reads the preimage out of that instead; the
+   field to paste one in by hand is still there for when that search comes up
+   empty.
 
 ---
 
