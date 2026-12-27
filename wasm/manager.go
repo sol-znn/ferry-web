@@ -145,9 +145,10 @@ func wholeHours(secs, btcSecs int, isInitiatorLeg bool) int {
 	return hours
 }
 
-// maxLockHours bounds a caller-supplied timelock. A year is far beyond any
-// real swap and keeps the locktime inside the range nLockTime can carry.
-const maxLockHours = 24 * 365
+// maxLockHours bounds a caller-supplied timelock. Kept 2 hours below
+// MaxCounterpartyLock (168h) so a contract created by this build is never
+// refused by a peer's AuditContract due to minor clock skew.
+const maxLockHours = 166
 
 // MaxCounterpartyLock caps how far in the future a counterparty's Bitcoin
 // contract locktime may be when audited. Without an upper bound, a hostile
@@ -457,6 +458,14 @@ func (m *Manager) AuditContract(id, contractHex string) (*Swap, error) {
 	// counterparty rebuilding with a better locktime gets a second chance.
 	if len(sw.Contract) > 0 {
 		if bytes.Equal(contract, sw.Contract) {
+			// Even on an identical resend, refuse an over-long pre-upgrade
+			// contract so re-auditing it does not quietly report success.
+			if remaining := time.Until(time.Unix(details.LockTime, 0)); remaining > MaxCounterpartyLock {
+				return nil, fmt.Errorf("contract locktime is %s away, above the %s maximum this "+
+					"tool will accept; refusing so your coins cannot be locked for an excessive "+
+					"period. Ask the counterparty to rebuild with a shorter timelock",
+					remaining.Truncate(time.Minute), MaxCounterpartyLock)
+			}
 			return sw, nil
 		}
 		if committed, why := sw.ContractCommitted(); committed {
@@ -694,41 +703,56 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*Swap, error) {
 		if err := bindFunding(ctx, backend, sw, params); err != nil {
 			// Already said, above, once.
 		} else {
-			feeRate, err := backend.FeeRate(ctx, 6)
-			if err != nil {
-				feeRate = 2.0
-			} else if rerr := checkServerFeeRate(feeRate); rerr != nil {
-				const cappedNote = "server fee estimate exceeded automatic cap; pre-signing refund at fallback rate instead"
-				if !loggedOnce(sw, cappedNote) {
-					sw.log("%s", cappedNote)
+			// Compute the refund vsize BEFORE building so an in-ceiling server
+			// quote that would hit dust (e.g. 350-500 sat/vB on 100k sat) is
+			// capped cleanly ahead of BuildRefund, and genuine address/script
+			// errors are logged verbatim instead of misattributed to fee caps.
+			destScript, derr := addressScript(sw.DestAddr, params)
+			if derr != nil {
+				msg := fmt.Sprintf("could not pre-sign refund: %v", derr)
+				if !loggedOnce(sw, msg) {
+					sw.log("%s", msg)
 				}
-				feeRate = fallbackFeeRate
-			}
-			refund, err := BuildRefund(sw.Contract, *sw.Funding, sw.Key, sw.DestAddr, feeRate, params)
-			if err == nil && exceedsAutoFeeShare(refund.Fee, sw.Funding.Value) {
-				if capped := capFeeRateForShare(sw.Funding.Value, refund.VSize); capped > 0 {
-					if smaller, serr := BuildRefund(sw.Contract, *sw.Funding, sw.Key, sw.DestAddr, capped, params); serr == nil {
+			} else if vsize, verr := spendVSize(sw.Contract, destScript, nil, sw.LockTime); verr != nil {
+				msg := fmt.Sprintf("could not pre-sign refund: %v", verr)
+				if !loggedOnce(sw, msg) {
+					sw.log("%s", msg)
+				}
+			} else {
+				feeRate, ferr := backend.FeeRate(ctx, 6)
+				if ferr != nil {
+					feeRate = fallbackFeeRate
+				} else if rerr := checkServerFeeRate(feeRate); rerr != nil {
+					const cappedNote = "server fee estimate exceeded automatic cap; pre-signing refund at fallback rate instead"
+					if !loggedOnce(sw, cappedNote) {
+						sw.log("%s", cappedNote)
+					}
+					feeRate = fallbackFeeRate
+				}
+				if exceedsAutoFeeShare(feeFor(feeRate, vsize), sw.Funding.Value) {
+					capped := capFeeRateForShare(sw.Funding.Value, vsize)
+					if capped == 0 {
+						capped = minRelayFeeRate
+					}
+					if capped < feeRate {
 						const shareNote = "server fee estimate exceeded 25% of contract value; capped pre-signed refund fee"
 						if !loggedOnce(sw, shareNote) {
 							sw.log("%s", shareNote)
 						}
-						refund = smaller
-					} else {
-						refund, err = nil, serr
+						feeRate = capped
+					}
+				}
+				refund, berr := BuildRefund(sw.Contract, *sw.Funding, sw.Key, sw.DestAddr, feeRate, params)
+				if berr != nil {
+					msg := fmt.Sprintf("could not pre-sign refund: %v", berr)
+					if !loggedOnce(sw, msg) {
+						sw.log("%s", msg)
 					}
 				} else {
-					refund, err = nil, fmt.Errorf("even minimum relay fee exceeds 25%% of the %d sat output", sw.Funding.Value)
+					sw.RefundTx = refund
+					sw.log("refund transaction pre-signed (%s, %d sat fee); it becomes broadcastable at %s",
+						refund.TxID, refund.Fee, time.Unix(sw.LockTime, 0).UTC().Format(time.RFC3339))
 				}
-			}
-			if err != nil {
-				const failNote = "could not pre-sign refund within automatic fee caps; retry later or use Recover"
-				if !loggedOnce(sw, failNote) {
-					sw.log("%s", failNote)
-				}
-			} else {
-				sw.RefundTx = refund
-				sw.log("refund transaction pre-signed (%s, %d sat fee); it becomes broadcastable at %s",
-					refund.TxID, refund.Fee, time.Unix(sw.LockTime, 0).UTC().Format(time.RFC3339))
 			}
 		}
 	}
@@ -1189,9 +1213,11 @@ type SpendOptions struct {
 	// FeeRate, when > 0, overrides the Esplora server's estimate with an
 	// explicit user-chosen sat/vB rate (still bounded by maxFeeRate).
 	FeeRate float64
-	// ConfirmHighFee acknowledges a server-quoted fee that consumes more than
-	// 25% of the contract output (never set by Auto Mode).
-	ConfirmHighFee bool
+	// MaxFeeSats, when > 0, is the exact fee ceiling (in satoshis) that the
+	// user explicitly confirmed for a spend whose fee exceeds 25% of the
+	// contract output. Never set by Auto Mode, and refused if the live fee
+	// rises above this amount.
+	MaxFeeSats int64
 }
 
 // Redeem claims a contract by revealing the secret, then broadcasts it.
@@ -1277,7 +1303,7 @@ func (m *Manager) RedeemWith(ctx context.Context, id, destAddr string, opts Spen
 		return nil, err
 	}
 	if fromServer {
-		if err := checkServerSpendFee(feeRate, spend, sw.Funding.Value, opts.ConfirmHighFee); err != nil {
+		if err := checkServerSpendFee(feeRate, spend, sw.Funding.Value, opts.MaxFeeSats); err != nil {
 			return nil, err
 		}
 	}
@@ -1362,14 +1388,21 @@ func (m *Manager) RefundWith(ctx context.Context, id, destAddr string, opts Spen
 		if err != nil {
 			return nil, err
 		}
-		if err := checkServerSpendFee(feeRate, spend, sw.Funding.Value, opts.ConfirmHighFee); err != nil {
+		if err := checkServerSpendFee(feeRate, spend, sw.Funding.Value, opts.MaxFeeSats); err != nil {
 			return nil, err
 		}
-	} else if !opts.ConfirmHighFee && exceedsAutoFeeShare(spend.Fee, sw.Funding.Value) {
+	} else if exceedsAutoFeeShare(spend.Fee, sw.Funding.Value) {
 		pct := float64(spend.Fee) * 100 / float64(sw.Funding.Value)
-		return nil, fmt.Errorf("pre-signed refund fee of %d sat (%.1f%% of the %d sat output) "+
-			"exceeds the 25%% automatic cap; tick high-fee confirmation or enter an explicit fee rate "+
-			"if you intend to pay that much", spend.Fee, pct, sw.Funding.Value)
+		if opts.MaxFeeSats <= 0 {
+			return nil, fmt.Errorf("pre-signed refund fee of %d sat (%.1f%% of the %d sat output) "+
+				"exceeds the 25%% automatic cap; confirm paying up to %d sat or enter an explicit fee rate "+
+				"if you intend to pay that much", spend.Fee, pct, sw.Funding.Value, spend.Fee)
+		}
+		if spend.Fee > opts.MaxFeeSats {
+			return nil, fmt.Errorf("pre-signed refund fee of %d sat (%.1f%% of the %d sat output) "+
+				"exceeds the %d sat fee you confirmed; review the fee or enter an explicit fee rate",
+				spend.Fee, pct, sw.Funding.Value, opts.MaxFeeSats)
+		}
 	}
 
 	txid, err := backend.Broadcast(ctx, spend.RawHex)
@@ -1600,6 +1633,7 @@ func (m *Manager) VerifyZenon(ctx context.Context, id, htlcID string) (*Swap, *z
 					preimageSearchPages, preimageSearchPageSize); ferr == nil {
 					sw.Secret = secret
 					sw.Zenon.HtlcID = htlcID
+					sw.Zenon.CreatePendingAt = nil
 					sw.Zenon.UnlockSeen = true
 					sw.log("Zenon HTLC %s is gone from the contract because it was unlocked; the "+
 						"preimage was read out of that transaction and checked against this "+
@@ -1639,6 +1673,7 @@ func (m *Manager) VerifyZenon(ctx context.Context, id, htlcID string) (*Swap, *z
 	// adopting whatever the counterparty locked is exactly what would make a
 	// re-verification of a rejected HTLC pass.
 	sw.Zenon.HtlcID = htlcID
+	sw.Zenon.CreatePendingAt = nil
 	sw.Zenon.ObservedToken = info.TokenStandard
 	sw.Zenon.ObservedHashLocked = info.HashLocked
 	sw.Zenon.ExpirationTime = info.ExpirationTime

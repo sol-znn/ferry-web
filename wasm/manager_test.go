@@ -2146,11 +2146,52 @@ func TestAuditContractCapsCounterpartyLocktimeAndWarnsLong(t *testing.T) {
 			}
 		})
 	}
+	// Re-auditing identical bytes of a pre-upgrade over-long contract must
+	// still refuse it rather than silently keeping the multi-year locktime.
+	t.Run("identical-bytes re-audit of pre-upgrade 5y contract refused", func(t *testing.T) {
+		m := newManager(t, &stubBackend{feeRate: 2})
+		lock := time.Now().Add(5 * 365 * 24 * time.Hour).Unix()
+		contract, err := BuildContract(refund.PKH, redeem.PKH, lock, hash)
+		if err != nil {
+			t.Fatalf("BuildContract: %v", err)
+		}
+		sw := &Swap{
+			ID: "bb000000000000d1", Network: "regtest", Role: RoleInitiator, Leg: LegReceive,
+			State: StateAwaitingFunding, Key: redeem, Secret: secret, SecretHash: hash,
+			AmountSats: 400_000, DestAddr: regtestDest, Contract: contract, LockTime: lock,
+			Zenon: ZenonLeg{ExpirationSeconds: 5 * 365 * 24 * 3600},
+		}
+		_ = m.Store.Save(sw)
+		if _, err := m.AuditContract(sw.ID, hex.EncodeToString(contract)); err == nil || !strings.Contains(err.Error(), "maximum") {
+			t.Fatalf("re-audit accepted pre-upgrade 5y contract: %v", err)
+		}
+	})
+
+	// Own-side Create aligns maxLockHours (166h) with AuditContract's 168h
+	// ceiling so anything Create allows is also accepted by the peer's AuditContract.
+	t.Run("Create enforces maxLockHours matching peer AuditContract", func(t *testing.T) {
+		m := newManager(t, &stubBackend{feeRate: 2})
+		if _, err := m.Create(CreateParams{
+			Role: RoleInitiator, Leg: LegSend, AmountSats: 400_000,
+			DestAddr: regtestDest, LockHours: maxLockHours,
+		}); err != nil {
+			t.Fatalf("Create refused maxLockHours=%d: %v", maxLockHours, err)
+		}
+		for _, bad := range []int{maxLockHours + 1, 168, 240, 720} {
+			if _, err := m.Create(CreateParams{
+				Role: RoleInitiator, Leg: LegSend, AmountSats: 400_000,
+				DestAddr: regtestDest, LockHours: bad,
+			}); err == nil {
+				t.Fatalf("Create accepted lockHours=%d above maxLockHours=%d", bad, maxLockHours)
+			}
+		}
+	})
 }
 
 // Server-supplied Esplora fee rates are bounded by maxServerFeeRate (500
 // sat/vB) and a 25% share of the contract output unless explicitly confirmed
-// or overridden with a user-typed fee rate.
+// with a concrete satoshi ceiling (MaxFeeSats) or overridden with a user-typed
+// fee rate.
 func TestServerFeeRateCeilingAndFeeShareCap(t *testing.T) {
 	params := &chaincfg.RegressionNetParams
 	refundKey, redeemKey := mustKey(t), mustKey(t)
@@ -2158,7 +2199,7 @@ func TestServerFeeRateCeilingAndFeeShareCap(t *testing.T) {
 	lockFuture := time.Now().Add(24 * time.Hour).Unix()
 	lockPast := time.Now().Add(-2 * time.Hour).Unix()
 
-	// 1. Redeem refuses >500 sat/vB server quote even with ConfirmHighFee,
+	// 1. Redeem refuses >500 sat/vB server quote even with MaxFeeSats,
 	//    and succeeds with explicit user-typed FeeRate.
 	c1, _ := BuildContract(refundKey.PKH, redeemKey.PKH, lockFuture, hash)
 	a1, _ := ContractAddress(c1, params)
@@ -2177,35 +2218,49 @@ func TestServerFeeRateCeilingAndFeeShareCap(t *testing.T) {
 	if _, err := m1.Redeem(t.Context(), sw1.ID, ""); err == nil || !strings.Contains(err.Error(), "automatic ceiling") {
 		t.Fatalf("Redeem accepted 600 sat/vB server quote: %v", err)
 	}
-	if _, err := m1.RedeemWith(t.Context(), sw1.ID, "", SpendOptions{ConfirmHighFee: true}); err == nil || !strings.Contains(err.Error(), "automatic ceiling") {
+	if _, err := m1.RedeemWith(t.Context(), sw1.ID, "", SpendOptions{MaxFeeSats: 1_000_000}); err == nil || !strings.Contains(err.Error(), "automatic ceiling") {
 		t.Fatalf("Redeem accepted >500 server quote without explicit rate: %v", err)
 	}
 	if got, err := m1.RedeemWith(t.Context(), sw1.ID, "", SpendOptions{FeeRate: 10}); err != nil || got.State != StateRedeemed {
 		t.Fatalf("Redeem with explicit rate failed: sw=%+v err=%v", got, err)
 	}
 
-	// 2. Redeem refuses server fee > 25% of small output (20,000 sat at 25 sat/vB),
-	//    succeeds when ConfirmHighFee=true.
-	fh2, ft2 := fundingTxPaying(t, pk1, 20_000)
-	b2 := &stubBackend{feeRate: 25, rawTx: map[string]string{ft2: fh2}}
+	// 2. Redeem binds high-fee confirmation to MaxFeeSats: if the server
+	//    quotes 130 sat/vB on click 1 and spikes to 455 sat/vB on click 2,
+	//    the confirmed MaxFeeSats from click 1 refuses the spike.
+	fh2, ft2 := fundingTxPaying(t, pk1, 150_000)
+	b2 := &stubBackend{feeRate: 130, rawTx: map[string]string{ft2: fh2}}
 	m2 := newManager(t, b2)
 	sw2 := &Swap{
 		ID: "bb00000000000003", Network: "regtest", Role: RoleParticipant, Leg: LegReceive,
 		State: StateFunded, Key: redeemKey, CounterpartyPKH: refundKey.PKH,
-		Secret: secret, SecretHash: hash, AmountSats: 20_000, Contract: c1,
+		Secret: secret, SecretHash: hash, AmountSats: 150_000, Contract: c1,
 		ContractAddr: a1.String(), DestAddr: regtestDest, LockTime: lockFuture,
-		Funding: &FundingOutput{TxID: ft2, Value: 20_000, Confirmed: true},
+		Funding: &FundingOutput{TxID: ft2, Value: 150_000, Confirmed: true},
 	}
 	_ = m2.Store.Save(sw2)
 	if _, err := m2.Redeem(t.Context(), sw2.ID, ""); err == nil || !strings.Contains(err.Error(), "25%") {
 		t.Fatalf("Redeem accepted >25%% automatic fee without confirmation: %v", err)
 	}
-	if got, err := m2.RedeemWith(t.Context(), sw2.ID, "", SpendOptions{ConfirmHighFee: true}); err != nil || got.State != StateRedeemed {
-		t.Fatalf("Redeem with ConfirmHighFee failed: sw=%+v err=%v", got, err)
+	// Compute the exact fee quoted at 130 sat/vB.
+	quoted130, err := BuildRedeem(c1, *sw2.Funding, redeemKey, secret, regtestDest, 130, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Server spikes to 455 sat/vB before the confirmed click.
+	b2.feeRate = 455
+	if _, err := m2.RedeemWith(t.Context(), sw2.ID, "", SpendOptions{MaxFeeSats: quoted130.Fee}); err == nil ||
+		!strings.Contains(err.Error(), "above the") {
+		t.Fatalf("Redeem accepted server fee spike above confirmed MaxFeeSats: %v", err)
+	}
+	// When the live fee matches the confirmed ceiling, broadcast succeeds.
+	b2.feeRate = 130
+	if got, err := m2.RedeemWith(t.Context(), sw2.ID, "", SpendOptions{MaxFeeSats: quoted130.Fee}); err != nil || got.State != StateRedeemed {
+		t.Fatalf("Redeem with matching MaxFeeSats failed: sw=%+v err=%v", got, err)
 	}
 
 	// 3. Refund without pre-signed tx refuses >500 sat/vB and >25% share;
-	//    pre-signed refund with >25% share also requires ConfirmHighFee or explicit FeeRate.
+	//    pre-signed refund with >25% share also requires matching MaxFeeSats or explicit FeeRate.
 	c3, _ := BuildContract(refundKey.PKH, redeemKey.PKH, lockPast, hash)
 	a3, _ := ContractAddress(c3, params)
 	pk3, _ := contractPkScript(c3, params)
@@ -2223,7 +2278,8 @@ func TestServerFeeRateCeilingAndFeeShareCap(t *testing.T) {
 	if _, err := m3.Refund(t.Context(), sw3.ID, ""); err == nil || !strings.Contains(err.Error(), "25%") {
 		t.Fatalf("Refund accepted >25%% automatic fee: %v", err)
 	}
-	// Legacy oversized pre-signed refund (>25%) also refused without confirmation.
+	// Legacy oversized pre-signed refund (>25%) also refused without confirmation
+	// or with an under-sized MaxFeeSats.
 	bigPre, err := BuildRefund(c3, *sw3.Funding, refundKey, regtestDest, 25, params)
 	if err != nil {
 		t.Fatal(err)
@@ -2233,30 +2289,103 @@ func TestServerFeeRateCeilingAndFeeShareCap(t *testing.T) {
 	if _, err := m3.Refund(t.Context(), sw3.ID, ""); err == nil || !strings.Contains(err.Error(), "25%") {
 		t.Fatalf("Refund broadcast oversized pre-signed tx without confirmation: %v", err)
 	}
+	if _, err := m3.RefundWith(t.Context(), sw3.ID, "", SpendOptions{MaxFeeSats: bigPre.Fee - 1}); err == nil ||
+		!strings.Contains(err.Error(), "fee you confirmed") {
+		t.Fatalf("Refund broadcast oversized pre-signed tx above MaxFeeSats: %v", err)
+	}
 	if got, err := m3.RefundWith(t.Context(), sw3.ID, "", SpendOptions{FeeRate: 2}); err != nil || got.State != StateRefunded || got.RefundTx.Fee*4 > 20_000 {
 		t.Fatalf("Refund with explicit low fee rate failed: sw=%+v err=%v", got, err)
 	}
 
-	// 4. Refresh pre-signing caps an absurd 9,999 sat/vB server quote cleanly.
-	fh4, ft4 := fundingTxPaying(t, pk1, 400_000)
-	b4 := &stubBackend{
-		feeRate: 9999,
-		utxos:   []chain.UTXO{{TxID: ft4, Value: 400_000, Status: chain.Status{Confirmed: true, BlockHeight: 100}}},
-		rawTx:   map[string]string{ft4: fh4},
+	// 4. Refresh pre-signing caps server quotes BEFORE BuildRefund across the
+	//    full range of values and rates (including quotes that would eat the
+	//    output into dust inside BuildRefund), while surfacing genuine DestAddr
+	//    errors verbatim.
+	for _, tc := range []struct {
+		value     int64
+		rate      float64
+		wantBuild bool
+	}{
+		{100_000, 100, true},
+		{100_000, 300, true},
+		{100_000, 350, true},
+		{100_000, 450, true},
+		{100_000, 500, true},
+		{100_000, 501, true},
+		{100_000, 9999, true},
+		{50_000, 200, true},
+		{20_000, 60, true},
+		{20_000, 80, true},
+		{1_100, 1, true},
+		{1_100, 2, true},
+	} {
+		fh, ft := fundingTxPaying(t, pk1, tc.value)
+		b := &stubBackend{
+			feeRate: tc.rate,
+			utxos:   []chain.UTXO{{TxID: ft, Value: tc.value, Status: chain.Status{Confirmed: true, BlockHeight: 100}}},
+			rawTx:   map[string]string{ft: fh},
+		}
+		m := newManager(t, b)
+		sw := &Swap{
+			ID: "bb00000000000005", Network: "regtest", Role: RoleInitiator, Leg: LegSend,
+			State: StateAwaitingFunding, Key: refundKey, CounterpartyPKH: redeemKey.PKH,
+			SecretHash: hash, AmountSats: tc.value, Contract: c1,
+			ContractAddr: a1.String(), DestAddr: regtestDest, LockTime: lockFuture,
+		}
+		_ = m.Store.Save(sw)
+		got, err := m.Refresh(t.Context(), sw.ID)
+		if err != nil {
+			t.Fatalf("Refresh(value=%d, rate=%g): %v", tc.value, tc.rate, err)
+		}
+		if tc.wantBuild {
+			if got.RefundTx == nil {
+				t.Fatalf("value=%d rate=%g: pre-signed refund was skipped", tc.value, tc.rate)
+			}
+			// Must stay within 25% share whenever a >=1 sat/vB rate fits;
+			// for tiny outputs (1,100 sat) where even 1 sat/vB exceeds 25%,
+			// it must fall back to the 1 sat/vB minimum relay rate.
+			maxAllowed := tc.value / 4
+			minFee := feeFor(minRelayFeeRate, got.RefundTx.VSize)
+			if minFee > maxAllowed {
+				maxAllowed = minFee
+			}
+			if got.RefundTx.Fee > maxAllowed {
+				t.Fatalf("value=%d rate=%g: pre-signed fee %d exceeded cap %d",
+					tc.value, tc.rate, got.RefundTx.Fee, maxAllowed)
+			}
+		}
 	}
-	m4 := newManager(t, b4)
-	sw4 := &Swap{
-		ID: "bb00000000000005", Network: "regtest", Role: RoleInitiator, Leg: LegSend,
+
+	// Genuine DestAddr error during Refresh pre-signing must be logged as-is,
+	// not masked by fee-cap fallback logic.
+	fhBad, ftBad := fundingTxPaying(t, pk1, 100_000)
+	bBad := &stubBackend{
+		feeRate: 5,
+		utxos:   []chain.UTXO{{TxID: ftBad, Value: 100_000, Status: chain.Status{Confirmed: true, BlockHeight: 100}}},
+		rawTx:   map[string]string{ftBad: fhBad},
+	}
+	mBad := newManager(t, bBad)
+	swBad := &Swap{
+		ID: "bb00000000000006", Network: "regtest", Role: RoleInitiator, Leg: LegSend,
 		State: StateAwaitingFunding, Key: refundKey, CounterpartyPKH: redeemKey.PKH,
-		SecretHash: hash, AmountSats: 400_000, Contract: c1,
-		ContractAddr: a1.String(), DestAddr: regtestDest, LockTime: lockFuture,
+		SecretHash: hash, AmountSats: 100_000, Contract: c1,
+		ContractAddr: a1.String(), DestAddr: "not-a-btc-address", LockTime: lockFuture,
 	}
-	_ = m4.Store.Save(sw4)
-	got4, err := m4.Refresh(t.Context(), sw4.ID)
+	_ = mBad.Store.Save(swBad)
+	gotBad, err := mBad.Refresh(t.Context(), swBad.ID)
 	if err != nil {
-		t.Fatalf("Refresh: %v", err)
+		t.Fatalf("Refresh(bad dest): %v", err)
 	}
-	if got4.RefundTx == nil || got4.RefundTx.Fee > 2000 {
-		t.Fatalf("Refresh did not cap 9999 sat/vB pre-signed refund: refund=%+v", got4.RefundTx)
+	if gotBad.RefundTx != nil {
+		t.Fatal("Refresh built pre-signed refund for invalid DestAddr")
+	}
+	foundAddrErr := false
+	for _, ev := range gotBad.Events {
+		if strings.Contains(ev.Message, "could not pre-sign refund:") && strings.Contains(ev.Message, "invalid destination address") {
+			foundAddrErr = true
+		}
+	}
+	if !foundAddrErr {
+		t.Fatalf("bad DestAddr error was not logged verbatim: %+v", gotBad.Events)
 	}
 }

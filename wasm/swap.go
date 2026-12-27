@@ -221,6 +221,14 @@ type ZenonLeg struct {
 	// useAutoRefresh asking.
 	VerifyPending bool `json:"verifyPending,omitempty"`
 
+	// CreatePendingAt records that this browser handed an htlc.Create block to
+	// Syrius whose outcome has not yet been confirmed (either in flight, timed
+	// out, returned without a hash, rejected ambiguously, or failed post-send
+	// verification). Persisted on the swap so a page reload or Auto Mode cannot
+	// double-lock ZNN under the same hashlock before a chain check confirms
+	// nothing landed.
+	CreatePendingAt *time.Time `json:"createPendingAt,omitempty"`
+
 	// UnlockHash is the transaction this browser published to unlock the
 	// counterparty's HTLC and take its ZNN.
 	//

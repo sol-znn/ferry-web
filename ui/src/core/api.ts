@@ -63,13 +63,13 @@ export const api = {
     id: string,
     destAddr: string,
     settings: Settings,
-    opts?: {feeRate?: number; confirmHighFee?: boolean},
+    opts?: {feeRate?: number; maxFeeSats?: number},
   ) =>
     wasmCall<Swap>('redeem', {
       id,
       destAddr,
       ...(opts?.feeRate && opts.feeRate > 0 ? {feeRate: opts.feeRate} : {}),
-      ...(opts?.confirmHighFee ? {confirmHighFee: true} : {}),
+      ...(opts?.maxFeeSats && opts.maxFeeSats > 0 ? {maxFeeSats: opts.maxFeeSats} : {}),
       settings,
     }),
 
@@ -77,13 +77,13 @@ export const api = {
     id: string,
     destAddr: string,
     settings: Settings,
-    opts?: {feeRate?: number; confirmHighFee?: boolean},
+    opts?: {feeRate?: number; maxFeeSats?: number},
   ) =>
     wasmCall<Swap>('refund', {
       id,
       destAddr,
       ...(opts?.feeRate && opts.feeRate > 0 ? {feeRate: opts.feeRate} : {}),
-      ...(opts?.confirmHighFee ? {confirmHighFee: true} : {}),
+      ...(opts?.maxFeeSats && opts.maxFeeSats > 0 ? {maxFeeSats: opts.maxFeeSats} : {}),
       settings,
     }),
 
@@ -101,6 +101,22 @@ export const api = {
    */
   findZenon: (id: string, settings: Settings) =>
     wasmCall<{swap: Swap; error?: string}>('zenonFind', {id, settings}),
+
+  /** Persist (or clear on definite pre-send decline) that an htlc.Create was
+   *  handed to Syrius and its outcome is not yet confirmed. */
+  zenonCreatePending: (id: string, clearDefiniteNotSent = false) =>
+    wasmCall<{swap: Swap}>('zenonCreatePending', {
+      id,
+      ...(clearDefiniteNotSent ? {clearDefiniteNotSent: true} : {}),
+    }),
+
+  /** Query the Zenon chain after an uncertain create; clears CreatePendingAt
+   *  only when zero matching HTLCs exist and the confirmation wait has passed. */
+  zenonCheckPending: (id: string, settings: Settings) =>
+    wasmCall<{swap: Swap; found: boolean; cleared: boolean; waitSeconds?: number; error?: string}>(
+      'zenonCheckPending',
+      {id, settings},
+    ),
 
   /**
    * Build the account block that performs one Zenon HTLC action, for a browser

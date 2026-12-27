@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -229,6 +230,11 @@ func planCreate(ctx context.Context, mgr *Manager, sw *Swap, from string, mom *z
 	if sw.Zenon.HtlcID != "" {
 		return fmt.Errorf("this swap already has a Zenon HTLC (%s). Creating a second one would "+
 			"lock a second lot of ZNN that only expiry can return", sw.Zenon.HtlcID)
+	}
+	if sw.Zenon.CreatePendingAt != nil {
+		return errors.New("a previous HTLC create for this swap has an unknown outcome. Search " +
+			"the Zenon chain for your HTLC first before creating another, because signing twice " +
+			"locks a second lot of ZNN under the same hashlock")
 	}
 	// The counterparty's Bitcoin contract is what the Zenon expiry has to be
 	// ordered against, and it is also the thing that has to be audited before
@@ -642,6 +648,7 @@ func handleWalletSent(ctx context.Context, a *API, body []byte) (any, error) {
 		// Recording it asserts nothing about it. Verified stays false until the
 		// chain agrees, and the pending reason goes where the card's badge reads it.
 		sw.Zenon.HtlcID = hash
+		sw.Zenon.CreatePendingAt = nil
 		sw.log("the wallet published an htlc.create as transaction %s", hash)
 		if err := a.Store.Save(sw); err != nil {
 			return nil, err
@@ -786,4 +793,111 @@ func checkFundingOnChain(ctx context.Context, backend chain.Backend, sw *Swap, m
 			depth, minDepth, plural(int(minDepth)))
 	}
 	return nil
+}
+
+// createPendingMinWait is how long after a wallet create request before an
+// empty Zenon chain search may clear CreatePendingAt. A freshly published
+// account block takes a couple of momentums (~20-40s) to appear on chain, so
+// clearing immediately on an empty search could allow a second create while
+// the first is still confirming.
+const createPendingMinWait = 60 * time.Second
+
+// handleZenonCreatePending marks (or clears after a definite pre-send decline)
+// that an htlc.Create wallet request is in flight or had an unknown outcome.
+func handleZenonCreatePending(_ context.Context, a *API, body []byte) (any, error) {
+	var req struct {
+		ID                   string `json:"id"`
+		ClearDefiniteNotSent bool   `json:"clearDefiniteNotSent,omitempty"`
+	}
+	if err := decode(body, &req); err != nil {
+		return nil, err
+	}
+	sw, err := a.Store.Load(req.ID)
+	if err != nil {
+		return nil, err
+	}
+	if !sw.ZenonHtlcIsOurs() {
+		return nil, errors.New("only the side creating the Zenon HTLC tracks pending creates")
+	}
+	if req.ClearDefiniteNotSent {
+		sw.Zenon.CreatePendingAt = nil
+	} else if sw.Zenon.HtlcID == "" {
+		now := time.Now().UTC()
+		sw.Zenon.CreatePendingAt = &now
+	}
+	if err := a.Store.Save(sw); err != nil {
+		return nil, err
+	}
+	return map[string]any{"swap": view(sw)}, nil
+}
+
+// handleZenonCheckPending queries the Zenon chain after an uncertain create.
+// If any matching HTLC create exists on the creator's chain, it adopts/reports
+// it. If none exists and at least createPendingMinWait has elapsed since
+// CreatePendingAt, it clears CreatePendingAt and returns cleared=true; if less
+// time has elapsed, it keeps CreatePendingAt set and returns waitSeconds.
+func handleZenonCheckPending(ctx context.Context, a *API, body []byte) (any, error) {
+	var req struct {
+		ID       string   `json:"id"`
+		Settings Settings `json:"settings"`
+	}
+	mgr, err := withManager(a, body, &req, func(r *struct {
+		ID       string   `json:"id"`
+		Settings Settings `json:"settings"`
+	}) Settings {
+		return r.Settings
+	})
+	if err != nil {
+		return nil, err
+	}
+	sw, err := a.Store.Load(req.ID)
+	if err != nil {
+		return nil, err
+	}
+	if sw.Zenon.HtlcID != "" {
+		if sw.Zenon.CreatePendingAt != nil {
+			sw.Zenon.CreatePendingAt = nil
+			_ = a.Store.Save(sw)
+		}
+		return map[string]any{"swap": view(sw), "found": true, "cleared": true}, nil
+	}
+	if mgr.Znn == nil {
+		return nil, errors.New("no Zenon node is set. Open Node settings and give this browser a Zenon JSON-RPC URL it can reach")
+	}
+	creator := strings.TrimSpace(sw.Zenon.SelfAddress)
+	if creator == "" {
+		return nil, errors.New("this swap does not record your Zenon address, so the chain cannot be searched; add your Zenon address or check Syrius history")
+	}
+	candidates, err := mgr.Znn.FindHtlcCreates(ctx, creator, sw.SecretHash, htlcSearchPages, htlcSearchPageSize)
+	if err != nil {
+		return nil, fmt.Errorf("could not read %s's chain from the node: %w", creator, err)
+	}
+	if len(candidates) > 0 {
+		foundSw, info, verr := mgr.FindZenonHtlc(ctx, req.ID)
+		if foundSw != nil {
+			adopted := foundSw.Zenon.HtlcID != ""
+			resp := map[string]any{"swap": view(foundSw), "htlc": info, "found": true, "cleared": adopted}
+			if verr != nil {
+				resp["error"] = verr.Error()
+			}
+			return resp, nil
+		}
+		return nil, verr
+	}
+	if sw.Zenon.CreatePendingAt != nil {
+		if elapsed := time.Since(*sw.Zenon.CreatePendingAt); elapsed < createPendingMinWait {
+			waitSecs := int(math.Ceil((createPendingMinWait - elapsed).Seconds()))
+			return map[string]any{
+				"swap":        view(sw),
+				"found":       false,
+				"cleared":     false,
+				"waitSeconds": waitSecs,
+			}, nil
+		}
+		sw.Zenon.CreatePendingAt = nil
+		if err := a.Store.Save(sw); err != nil {
+			return nil, err
+		}
+	}
+	return map[string]any{"swap": view(sw), "found": false, "cleared": true}, nil
 }

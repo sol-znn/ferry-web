@@ -80,6 +80,10 @@ export interface ZenonLeg {
   verifyError?: string
   /** Not checked against the chain YET — not checked and found wanting. */
   verifyPending?: boolean
+  /** ISO timestamp recorded when an htlc.Create was handed to Syrius and its
+   *  outcome is not yet confirmed, persisted so reloads and Auto Mode cannot
+   *  double-lock ZNN under the same hashlock. */
+  createPendingAt?: string
   /**
    * The transaction this browser published to unlock the counterparty's HTLC. An
    * unlock deletes the entry, so afterwards no node can be asked whether this leg

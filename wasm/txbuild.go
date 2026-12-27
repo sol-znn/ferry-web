@@ -53,18 +53,29 @@ func exceedsAutoFeeShare(fee, value int64) bool {
 }
 
 // checkServerSpendFee refuses an automatic spend whose fee exceeds 25% of the
-// funding value unless the user explicitly confirmed it.
-func checkServerSpendFee(feeRate float64, spend *SpendResult, fundingValue int64, confirmHighFee bool) error {
+// funding value unless the user explicitly confirmed a concrete upper bound in
+// satoshis (maxFeeSats) that covers spend.Fee. Binding confirmation to a
+// specific satoshi ceiling prevents a server from quoting 28% on the first
+// click and spiking to 98% on the confirmed click.
+func checkServerSpendFee(feeRate float64, spend *SpendResult, fundingValue int64, maxFeeSats int64) error {
 	if err := checkServerFeeRate(feeRate); err != nil {
 		return err
 	}
-	if !confirmHighFee && exceedsAutoFeeShare(spend.Fee, fundingValue) {
-		pct := float64(spend.Fee) * 100 / float64(fundingValue)
-		return fmt.Errorf("automatic fee of %d sat (%.1f%% of the %d sat output at %.2f sat/vB) "+
-			"exceeds the 25%% automatic cap; tick high-fee confirmation or enter an explicit fee rate "+
-			"if you intend to pay that much", spend.Fee, pct, fundingValue, feeRate)
+	if !exceedsAutoFeeShare(spend.Fee, fundingValue) {
+		return nil
 	}
-	return nil
+	pct := float64(spend.Fee) * 100 / float64(fundingValue)
+	if maxFeeSats > 0 {
+		if spend.Fee <= maxFeeSats {
+			return nil
+		}
+		return fmt.Errorf("the live fee rose to %d sat (%.1f%% of the %d sat output at %.2f sat/vB), "+
+			"above the %d sat fee you confirmed; review the updated fee or enter an explicit fee rate",
+			spend.Fee, pct, fundingValue, feeRate, maxFeeSats)
+	}
+	return fmt.Errorf("automatic fee of %d sat (%.1f%% of the %d sat output at %.2f sat/vB) "+
+		"exceeds the 25%% automatic cap; confirm paying up to %d sat or enter an explicit fee rate "+
+		"if you intend to pay that much", spend.Fee, pct, fundingValue, feeRate, spend.Fee)
 }
 
 // capFeeRateForShare returns the highest sat/vB rate (at least minRelayFeeRate)

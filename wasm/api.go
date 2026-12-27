@@ -318,34 +318,36 @@ var routes map[string]handler
 
 func init() {
 	routes = map[string]handler{
-		"config":       handleConfig,
-		"list":         handleList,
-		"create":       handleCreate,
-		"get":          handleGet,
-		"counterparty": handleCounterparty,
-		"audit":        handleAudit,
-		"fundingSent":  handleFundingSent,
-		"refresh":      handleRefresh,
-		"redeem":       handleRedeem,
-		"refund":       handleRefund,
-		"zenon":        handleZenon,
-		"zenonFind":    handleZenonFind,
-		"walletSync":   handleWalletSync,
-		"walletBlock":  handleWalletBlock,
-		"walletSent":   handleWalletSent,
-		"fundingCheck": handleFundingCheck,
-		"secret":       handleSetSecret,
-		"zenonTerms":   handleZenonTerms,
-		"archive":      handleArchive,
-		"delete":       handleDelete,
-		"offer":        handleOffer,
-		"decodeOffer":  handleDecodeOffer,
-		"recovery":     handleRecovery,
-		"rebuild":      handleRebuild,
-		"estimate":     handleEstimate,
-		"sessionNew":   handleSessionNew,
-		"sessionSend":  handleSessionSend,
-		"sessionOpen":  handleSessionOpen,
+		"config":             handleConfig,
+		"list":               handleList,
+		"create":             handleCreate,
+		"get":                handleGet,
+		"counterparty":       handleCounterparty,
+		"audit":              handleAudit,
+		"fundingSent":        handleFundingSent,
+		"refresh":            handleRefresh,
+		"redeem":             handleRedeem,
+		"refund":             handleRefund,
+		"zenon":              handleZenon,
+		"zenonFind":          handleZenonFind,
+		"walletSync":         handleWalletSync,
+		"walletBlock":        handleWalletBlock,
+		"walletSent":         handleWalletSent,
+		"zenonCreatePending": handleZenonCreatePending,
+		"zenonCheckPending":  handleZenonCheckPending,
+		"fundingCheck":       handleFundingCheck,
+		"secret":             handleSetSecret,
+		"zenonTerms":         handleZenonTerms,
+		"archive":            handleArchive,
+		"delete":             handleDelete,
+		"offer":              handleOffer,
+		"decodeOffer":        handleDecodeOffer,
+		"recovery":           handleRecovery,
+		"rebuild":            handleRebuild,
+		"estimate":           handleEstimate,
+		"sessionNew":         handleSessionNew,
+		"sessionSend":        handleSessionSend,
+		"sessionOpen":        handleSessionOpen,
 
 		// The board. Everything here is about events rather than swaps: it
 		// signs what this browser publishes and verifies what strangers do.
@@ -598,11 +600,11 @@ func handleRefresh(ctx context.Context, a *API, body []byte) (any, error) {
 }
 
 type spendReq struct {
-	ID             string   `json:"id"`
-	DestAddr       string   `json:"destAddr"`
-	FeeRate        float64  `json:"feeRate,omitempty"`
-	ConfirmHighFee bool     `json:"confirmHighFee,omitempty"`
-	Settings       Settings `json:"settings"`
+	ID         string   `json:"id"`
+	DestAddr   string   `json:"destAddr"`
+	FeeRate    float64  `json:"feeRate,omitempty"`
+	MaxFeeSats int64    `json:"maxFeeSats,omitempty"`
+	Settings   Settings `json:"settings"`
 }
 
 func handleRedeem(ctx context.Context, a *API, body []byte) (any, error) {
@@ -612,8 +614,8 @@ func handleRedeem(ctx context.Context, a *API, body []byte) (any, error) {
 		return nil, err
 	}
 	sw, err := mgr.RedeemWith(ctx, req.ID, req.DestAddr, SpendOptions{
-		FeeRate:        req.FeeRate,
-		ConfirmHighFee: req.ConfirmHighFee,
+		FeeRate:    req.FeeRate,
+		MaxFeeSats: req.MaxFeeSats,
 	})
 	if err != nil {
 		return nil, err
@@ -628,8 +630,8 @@ func handleRefund(ctx context.Context, a *API, body []byte) (any, error) {
 		return nil, err
 	}
 	sw, err := mgr.RefundWith(ctx, req.ID, req.DestAddr, SpendOptions{
-		FeeRate:        req.FeeRate,
-		ConfirmHighFee: req.ConfirmHighFee,
+		FeeRate:    req.FeeRate,
+		MaxFeeSats: req.MaxFeeSats,
 	})
 	if err != nil {
 		return nil, err

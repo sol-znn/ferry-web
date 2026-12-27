@@ -1,4 +1,5 @@
 import {computed, onScopeDispose, readonly, ref} from 'vue'
+import {isDev} from '@/core/env'
 
 import {
   canSignMessage,
@@ -49,19 +50,56 @@ const sending = ref(false)
 const error = ref('')
 
 /**
- * Swaps whose latest `htlc.Create` wallet send ended with an unknown outcome
- * (timeout, missing hash, or ambiguous wallet error). Kept at module scope so
- * navigating away and back while a wallet prompt is still open never re-enables
- * a blind second create that would double-lock ZNN under the same hashlock.
+ * Swaps whose latest `htlc.Create` wallet send is in flight or ended with an
+ * unknown outcome (timeout, missing hash, ambiguous wallet error, or post-send
+ * mismatch). Persisted in localStorage alongside the swap's own CreatePendingAt
+ * field so a page reload or Auto Mode can never silently open a second create
+ * that would double-lock ZNN under the same hashlock.
  */
-const uncertainCreates = ref<Record<string, boolean>>({})
+const UNCERTAIN_STORAGE_KEY = isDev ? 'ferry.dev.zenon.uncertain' : 'ferry.zenon.uncertain'
+
+function readUncertain(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(UNCERTAIN_STORAGE_KEY)
+    const v: unknown = JSON.parse(raw || '{}')
+    if (!v || typeof v !== 'object') return {}
+    const out: Record<string, number> = {}
+    for (const [k, ts] of Object.entries(v as Record<string, unknown>)) {
+      if (typeof ts === 'number' && Number.isFinite(ts) && ts > 0) out[k] = ts
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+function saveUncertain(map: Record<string, number>) {
+  try {
+    localStorage.setItem(UNCERTAIN_STORAGE_KEY, JSON.stringify(map))
+  } catch {
+    // Storage refused; the Go swap record still persists CreatePendingAt.
+  }
+}
+
+const uncertainCreates = ref<Record<string, number>>(readUncertain())
+
+/** Swaps whose timed-out Syrius `sendAccountBlock` promise is still unsettled
+ *  in this tab (the approval window may still be open). While true, no empty
+ *  chain search may clear the create guard. */
+const pendingLateCreates = ref<Record<string, boolean>>({})
 
 function isCreateUncertain(swapId: string): boolean {
-  return uncertainCreates.value[swapId] === true
+  return Boolean(uncertainCreates.value[swapId])
+}
+
+function uncertainSince(swapId: string): number {
+  return uncertainCreates.value[swapId] ?? 0
 }
 
 function markCreateUncertain(swapId: string) {
-  uncertainCreates.value = {...uncertainCreates.value, [swapId]: true}
+  const next = {...uncertainCreates.value, [swapId]: Date.now()}
+  uncertainCreates.value = next
+  saveUncertain(next)
 }
 
 function clearCreateUncertain(swapId: string) {
@@ -69,6 +107,21 @@ function clearCreateUncertain(swapId: string) {
   const next = {...uncertainCreates.value}
   delete next[swapId]
   uncertainCreates.value = next
+  saveUncertain(next)
+}
+
+function hasPendingLateCreate(swapId: string): boolean {
+  return pendingLateCreates.value[swapId] === true
+}
+
+function setPendingLateCreate(swapId: string, pending: boolean) {
+  if (pending) {
+    pendingLateCreates.value = {...pendingLateCreates.value, [swapId]: true}
+  } else if (pendingLateCreates.value[swapId]) {
+    const next = {...pendingLateCreates.value}
+    delete next[swapId]
+    pendingLateCreates.value = next
+  }
 }
 
 /**
@@ -265,8 +318,11 @@ export function useZenonWallet() {
     error: readonly(error),
     epoch: readonly(epoch),
     isCreateUncertain,
+    uncertainSince,
     markCreateUncertain,
     clearCreateUncertain,
+    hasPendingLateCreate,
+    setPendingLateCreate,
     identity,
     connect,
     forget,
