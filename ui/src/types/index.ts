@@ -172,6 +172,7 @@ export interface Swap {
   refundTx?: SpendResult
   redeemTx?: SpendResult
   fundingBroadcast?: FundingBroadcast
+  fundingIntent?: boolean
 
   zenon: ZenonLeg
   events: SwapEvent[]

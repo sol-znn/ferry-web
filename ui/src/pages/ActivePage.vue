@@ -36,7 +36,8 @@ import EmptyState from '@/components/EmptyState.vue'
 import ErrorState from '@/components/ErrorState.vue'
 import LoadingState from '@/components/LoadingState.vue'
 import {api} from '@/core/api'
-import {ZNN_ZTS, btc} from '@/core/format'
+import {ZNN_ZTS, btc, isZnnToken, tokenFullName, tokenName} from '@/core/format'
+import {computeBoardDrift, shouldAutoAttachSession} from '@/core/session-guards'
 import {useFerry} from '@/core/composables/useFerry'
 import {useSettings} from '@/core/composables/useSettings'
 import {useUnlockCost} from '@/core/composables/useUnlockCost'
@@ -58,6 +59,8 @@ const zenon = useZenonWallet()
 watch(session.pendingOffer, (offer) => {
   if (!offer) return
   offerBlob.value = offer
+  sessionOfferRaw.value = offer.trim()
+  sessionOfferRoomId.value = session.pendingOfferRoomId.value || session.room.value?.roomId || ''
   tab.value = 'offer'
   // Gated like every other way this panel opens — see openNewSwapForm. An
   // offer arriving is the clearest case of "skipped the button": nobody
@@ -72,30 +75,29 @@ watch(session.pendingOffer, (offer) => {
  * round, how much of each — so the page opens on the trade rather than on a
  * blank slate they would have to retype from memory.
  *
- * It is a head start and never an authority, and the distinction is load-bearing
- * for the same reason `applyOffer` exists: nothing on a board has been signed by
- * a counterparty, so none of it may pin a swap term. `prefilled` and `decoded`
- * are deliberately left alone, so the fields stay editable and the real
- * `swapoffer1` — which arrives over the session moments later and IS signed —
- * overwrites these values and locks them through the ordinary path. Go still
- * refuses any create that drifts from that offer.
+ * Any prior decoded offer is cleared so a stale offer never stays pinned over
+ * a fresh board trade. The agreed board terms are also retained in `useSession`
+ * (`session.agreedTrade`) so navigating to another page and back never loses
+ * them; whenever the form or a decoded offer disagrees with them, `boardDrift`
+ * flags every difference and requires explicit confirmation before Create is
+ * enabled.
  *
  * What it does not fill in is the pair only this user can supply: the Bitcoin
  * payout address and their own Zenon address. Those come from the wallets below
  * when either is connected, and are the one thing left to do on arrival.
  */
 function applyPendingTrade(trade: PendingTrade) {
-  form.value.leg = trade.leg
-  form.value.role = trade.role
-  // Through the tab as well, so the panel showing agrees with the side it just
-  // filled in — the same reason applyOffer sets both.
-  tab.value = trade.role === 'participant' ? 'join' : 'start'
-  form.value.amountSats = String(trade.amountSats)
-  form.value.zenonAmount = trade.zenonAmount
-  form.value.zenonToken = trade.zenonToken
-  form.value.lockHours = trade.lockHours ? String(trade.lockHours) : ''
-  form.value.zenonPeerAddress = trade.zenonPeerAddress
-  fromBoard.value = {postId: trade.postId, peer: trade.peer}
+  decoded.value = null
+  decodedFrom.value = ''
+  prefilled.value = false
+  offerBlob.value = ''
+  fillBoardTerms(trade)
+  // Persist in session module state (survives route navigation) if not already
+  // recorded by useBoard.
+  if (session.agreedTrade.value?.trade.postId !== trade.postId) {
+    session.setAgreedTrade(trade)
+  }
+  boardDiffConfirmed.value = false
   // Consumed rather than left standing: it has been applied, and a later visit
   // to this page should not refill a form from a trade already made.
   session.pendingTrade.value = null
@@ -113,9 +115,56 @@ watch(session.pendingTrade, (trade) => {
   if (trade) applyPendingTrade(trade)
 })
 
-/** Which board post this form came from, for the banner. Cleared when the swap
- *  is created or the form is abandoned. */
-const fromBoard = ref<{postId: string; peer: string} | null>(null)
+/** Full board trade agreed for the current session, read from session module
+ *  state so navigating to /board or /docs and returning preserves it. */
+const fromBoard = computed<PendingTrade | null>(() => session.agreedTrade.value?.trade ?? null)
+/** Session room id that originated `fromBoard`, so leaving that session and
+ *  joining a different one never auto-attaches this form to the new peer. */
+const fromBoardRoomId = computed(() => session.agreedTrade.value?.roomId ?? '')
+/** Explicit acknowledgement required when the form or decoded offer disagrees
+ *  with the trade agreed on the board. */
+const boardDiffConfirmed = ref(false)
+/** Exact offer string delivered by the currently open session, if any. */
+const sessionOfferRaw = ref('')
+/** Session room id that delivered `sessionOfferRaw`. */
+const sessionOfferRoomId = ref('')
+/** Explicit opt-in when the user wants to attach an unrelated/manual swap to
+ *  an already-open session (including replacing another swap attached to it). */
+const attachToSession = ref(false)
+
+/** Put the terms agreed on the board into the form. */
+function fillBoardTerms(trade: PendingTrade) {
+  form.value.leg = trade.leg
+  form.value.role = trade.role
+  // Through the tab as well, so the panel showing agrees with the side it just
+  // filled in — the same reason applyOffer sets both.
+  tab.value = trade.role === 'participant' ? 'join' : 'start'
+  form.value.amountSats = String(trade.amountSats)
+  form.value.zenonAmount = trade.zenonAmount
+  form.value.zenonToken = trade.zenonToken
+  form.value.lockHours = trade.lockHours ? String(trade.lockHours) : ''
+  form.value.zenonPeerAddress = trade.zenonPeerAddress || session.peerAddresses.value?.znn || ''
+  if (!isZnnToken(trade.zenonToken)) showAdvanced.value = true
+}
+
+/** Explicitly abandon the agreed board trade without leaving the session. */
+function abandonBoardTrade() {
+  session.clearAgreedTrade()
+  boardDiffConfirmed.value = false
+}
+
+// Leaving a session or joining a different room invalidates any prior opt-in
+// and any session-originated offer provenance.
+watch(
+  () => session.room.value?.roomId ?? '',
+  (nextRoomId) => {
+    attachToSession.value = false
+    if (sessionOfferRoomId.value && sessionOfferRoomId.value !== nextRoomId) {
+      sessionOfferRaw.value = ''
+      sessionOfferRoomId.value = ''
+    }
+  },
+)
 
 /**
  * Fill in the two addresses that are this user's own, from the wallets they
@@ -139,8 +188,8 @@ function fillOwnAddresses() {
  *
  * A board accept sends one, so the side that was waiting on the board gets the
  * field filled without asking. Into an empty field only, and never over a term
- * an offer has pinned — `lockedPeerZenon` is what a signed `swapoffer1` sets,
- * and a message with no signature behind it may not move a value that has one.
+ * an offer has pinned — `lockedPeerZenon` is what a decoded `swapoffer1` sets,
+ * and a standalone address message may not move a value the offer carries.
  *
  * Their Bitcoin address is carried in the message and deliberately not applied
  * anywhere: the Bitcoin side of a swap is identified by a pubkey hash, which is
@@ -286,6 +335,22 @@ onMounted(async () => {
   // is declared.
   const trade = session.pendingTrade.value
   if (trade) applyPendingTrade(trade)
+  else if (fromBoard.value) {
+    // Returning from another page (/board, /docs): restore the agreed board
+    // terms into the form without reopening the terms dialog.
+    fillBoardTerms(fromBoard.value)
+    fillOwnAddresses()
+  }
+  // An offer may already have arrived on the active session before this page
+  // mounted (for example while the user was still on /board).
+  const existingOffer = session.pendingOffer.value
+  if (existingOffer) {
+    offerBlob.value = existingOffer
+    sessionOfferRaw.value = existingOffer.trim()
+    sessionOfferRoomId.value = session.pendingOfferRoomId.value || session.room.value?.roomId || ''
+    tab.value = 'offer'
+    openNewSwapForm()
+  }
   await reload('active')
 })
 
@@ -293,11 +358,16 @@ onMounted(async () => {
 // "Amount (sats)" and "Zenon amount" as two unrelated fields is the same trade
 // described twice; labelling them send/receive is describing it once.
 const sending = computed(() => (form.value.leg === 'send' ? 'btc' : 'znn'))
+const formAssetLabel = computed(() => tokenName(form.value.zenonToken))
 
-const LEGS: {value: Leg; title: string; sub: string}[] = [
-  {value: 'send', title: 'Send BTC', sub: 'You pay Bitcoin and receive ZNN'},
-  {value: 'receive', title: 'Receive BTC', sub: 'You pay ZNN and receive Bitcoin'},
-]
+const LEGS = computed<{value: Leg; title: string; sub: string}[]>(() => [
+  {value: 'send', title: 'Send BTC', sub: `You pay Bitcoin and receive ${formAssetLabel.value}`},
+  {
+    value: 'receive',
+    title: 'Receive BTC',
+    sub: `You pay ${formAssetLabel.value} and receive Bitcoin`,
+  },
+])
 
 const amountBtc = computed(() => {
   const n = Number(form.value.amountSats)
@@ -395,6 +465,62 @@ const termDrift = computed(() => {
 })
 
 /**
+ * Terms where the live form disagrees with the trade agreed on the board.
+ *
+ * Comparing the live form itself (rather than only `decoded`) means neither a
+ * substituted offer, a subsequent failed decode, nor an accidental edit can
+ * bypass the board comparison.
+ */
+const boardDrift = computed(() => computeBoardDrift(fromBoard.value, form.value))
+
+/**
+ * Attach automatically ONLY when an open session is not already attached to
+ * another swap AND either:
+ *  - a decoded offer arrived on this exact session room (never a third party's
+ *    pasted offer, even when a board trade is still standing), OR
+ *  - no offer is decoded and the form came from this session's board trade.
+ */
+const willAutoAttachSession = computed(() =>
+  shouldAutoAttachSession({
+    sessionActive: session.active.value,
+    sessionSwapId: session.swapId.value,
+    currentRoomId: session.room.value?.roomId ?? '',
+    hasDecodedOffer: Boolean(decoded.value),
+    decodedFrom: decodedFrom.value,
+    sessionOfferRaw: sessionOfferRaw.value,
+    sessionOfferRoomId: sessionOfferRoomId.value,
+    hasAgreedBoardTrade: Boolean(fromBoard.value),
+    agreedBoardRoomId: fromBoardRoomId.value,
+    hasBoardDrift: boardDrift.value.length > 0,
+  }),
+)
+
+const willAttachSession = computed(
+  () => session.active.value && (willAutoAttachSession.value || attachToSession.value),
+)
+
+watch(
+  [
+    decoded,
+    fromBoard,
+    () => form.value.leg,
+    () => form.value.role,
+    () => form.value.amountSats,
+    () => form.value.zenonAmount,
+    () => form.value.zenonToken,
+  ],
+  () => {
+    boardDiffConfirmed.value = false
+  },
+)
+
+// A fresh decoded offer must never inherit an attach opt-in ticked for an
+// earlier form or offer.
+watch(decoded, () => {
+  attachToSession.value = false
+})
+
+/**
  * The gate, on the way IN to the form rather than on the way out.
  *
  * It used to sit on Create, which reads naturally -- accept these terms to
@@ -460,14 +586,17 @@ async function create() {
       settings.value,
     )
     await reload('active')
-    // A session open before the swap existed now has something to be about.
-    // Attaching is what gives arriving values somewhere to go -- until then they
-    // are received, checked against nothing, and reported as such.
-    //
-    // It is also all that is needed to start the outgoing half: the session
-    // watches the attached swap and publishes each hand-off as it comes to
-    // exist. See publishOwed in useSession.
-    if (session.active.value) {
+    // Attach to the open session ONLY when the session is unattached and this
+    // form came from that session (board trade or session offer), or when the
+    // user explicitly opted in via attachToSession.
+    const attaching = willAttachSession.value
+    const usedSessionTrade =
+      attaching ||
+      !session.active.value ||
+      (Boolean(decoded.value) &&
+        Boolean(sessionOfferRaw.value) &&
+        decodedFrom.value === sessionOfferRaw.value)
+    if (attaching) {
       session.attach(created.id, created.role)
       // The offer is the exception, sent here because it is not a hand-off: it
       // does not update the counterparty's swap, it is what brings one into
@@ -489,11 +618,25 @@ async function create() {
       }
     }
     // The swap it made is now the thing worth looking at, so the form that made
-    // it gets out of the way.
+    // it gets out of the way. Only clear session.agreedTrade / pendingOffer when
+    // this swap actually consumed the session's trade — creating an unrelated
+    // swap (e.g. a third party's pasted offer) must not strip the board-drift
+    // protection or pending offer belonging to an open session with someone else.
     newOpen.value = false
     prefilled.value = false
-    fromBoard.value = null
-    offerBlob.value = ''
+    if (usedSessionTrade) {
+      session.clearAgreedTrade()
+      session.clearPendingOffer()
+      sessionOfferRaw.value = ''
+      sessionOfferRoomId.value = ''
+    } else if (fromBoard.value) {
+      fillBoardTerms(fromBoard.value)
+      form.value.secretHashHex = ''
+      form.value.counterpartyPkhHex = ''
+    }
+    boardDiffConfirmed.value = false
+    attachToSession.value = false
+    offerBlob.value = session.pendingOffer.value
     decoded.value = null
     decodedFrom.value = ''
   } catch (e) {
@@ -560,16 +703,31 @@ function restoreTerms() {
 function discardOffer() {
   decoded.value = null
   decodedFrom.value = ''
+  sessionOfferRaw.value = ''
+  sessionOfferRoomId.value = ''
+  session.clearPendingOffer()
   offerBlob.value = ''
   prefilled.value = false
+  boardDiffConfirmed.value = false
+  // If this form started from a board trade, dropping their altered offer must
+  // restore the agreed board terms rather than leaving the dropped offer's
+  // values sitting under the "From the board" banner (keeping any peer Zenon
+  // address that arrived over the session when the post did not name one).
+  if (fromBoard.value) {
+    fillBoardTerms(fromBoard.value)
+    form.value.secretHashHex = ''
+    form.value.counterpartyPkhHex = ''
+  }
 }
 
 async function decode() {
   decodeError.value = ''
-  decoded.value = null
   try {
     const raw = offerBlob.value.trim()
     const d = await api.decodeOffer(raw)
+    // Only replace the active decoded offer once decoding succeeds, so a
+    // malformed follow-up string can never wipe `decoded` while leaving
+    // previously filled form fields unprotected.
     decoded.value = d
     decodedFrom.value = raw
     applyOffer(d)
@@ -626,10 +784,7 @@ async function decode() {
           <!-- Closing needs no gate — only opening does — so this is the one
                place that still touches `newOpen` directly rather than going
                through openNewSwapForm. -->
-          <Button
-            size="sm"
-            @click="newOpen ? ((newOpen = false), (fromBoard = null)) : openNewSwapForm()"
-          >
+          <Button size="sm" @click="newOpen ? (newOpen = false) : openNewSwapForm()">
             <component :is="newOpen ? XIcon : PlusIcon" />
             {{ newOpen ? 'Close' : 'New swap' }}
           </Button>
@@ -749,7 +904,7 @@ async function decode() {
                term. These are still editable, and their real offer arrives over
                the session in a moment and locks the terms it carries. -->
           <div
-            v-if="fromBoard && !prefilled"
+            v-if="fromBoard && !prefilled && !boardDrift.length"
             class="flex flex-wrap items-start gap-2 rounded-md border border-primary/40 bg-primary/5 p-3 text-sm"
           >
             <ArrowRightLeftIcon class="mt-0.5 size-4 shrink-0 text-primary" />
@@ -761,15 +916,75 @@ async function decode() {
                 {{ form.leg === 'send' ? 'send Bitcoin' : 'receive Bitcoin' }}.
               </p>
               <p class="text-muted-foreground">
-                The amounts and direction are what the two of you agreed. Add your addresses below
-                and press Create — their signed offer arrives over the session and locks the terms
-                it carries, which is what a swap is actually built against.
+                The amounts and direction are what the two of you agreed on the board. Add your
+                addresses below and press Create — when their offer arrives over the session it is
+                compared against these agreed terms before anything is created.
               </p>
+              <Button
+                variant="ghost"
+                size="sm"
+                class="justify-self-start"
+                @click="abandonBoardTrade"
+              >
+                Abandon board trade
+              </Button>
             </div>
           </div>
 
           <div
-            v-if="prefilled && !termDrift.length"
+            v-if="boardDrift.length"
+            class="grid gap-3 rounded-md border border-destructive/50 bg-destructive/5 p-3 text-sm"
+          >
+            <div class="flex items-start gap-2">
+              <TriangleAlertIcon class="mt-0.5 size-4 shrink-0 text-destructive" />
+              <div class="grid min-w-0 flex-1 gap-1">
+                <p>
+                  <strong>
+                    {{
+                      prefilled
+                        ? 'Their offer differs from the trade agreed on the board.'
+                        : 'This form differs from the trade agreed on the board.'
+                    }}
+                  </strong>
+                  An offer string is unsigned, so the counterparty can send different amounts,
+                  direction, or a different Zenon token than the board post advertised.
+                </p>
+              </div>
+            </div>
+            <dl class="grid gap-1.5">
+              <div
+                v-for="d in boardDrift"
+                :key="d.label"
+                class="grid gap-x-3 gap-y-0.5 sm:grid-cols-[minmax(0,10rem)_minmax(0,1fr)]"
+              >
+                <dt class="text-xs font-semibold">{{ d.label }}</dt>
+                <dd class="grid min-w-0 gap-0.5 font-mono text-xs break-all">
+                  <span class="text-muted-foreground">agreed on board: {{ d.agreed }}</span>
+                  <span class="text-destructive">
+                    {{ prefilled ? 'their offer' : 'this form' }}: {{ d.actual }}
+                  </span>
+                </dd>
+              </div>
+            </dl>
+            <label class="flex cursor-pointer items-start gap-2 text-xs">
+              <input v-model="boardDiffConfirmed" type="checkbox" class="mt-0.5 shrink-0" />
+              <span>
+                I checked every changed term above and explicitly want to create this swap with
+                these terms instead of the board trade.
+              </span>
+            </label>
+            <div class="flex flex-wrap gap-2">
+              <Button v-if="prefilled" variant="ghost" size="sm" @click="discardOffer">
+                Drop their offer and restore board terms
+              </Button>
+              <Button v-if="!prefilled" variant="ghost" size="sm" @click="abandonBoardTrade">
+                Abandon board trade
+              </Button>
+            </div>
+          </div>
+
+          <div
+            v-if="prefilled && !termDrift.length && !boardDrift.length"
             class="flex flex-wrap items-start gap-2 rounded-md border border-success/40 bg-success/5 p-3 text-sm"
           >
             <ClipboardCheckIcon class="mt-0.5 size-4 shrink-0 text-success" />
@@ -913,8 +1128,11 @@ async function decode() {
                   class="font-mono tabular-nums"
                   :class="lockedByOffer ? LOCKED_FIELD : ''"
                 />
-                <p class="h-4 text-xs text-muted-foreground">
-                  {{ form.zenonToken ? 'of the token set below' : 'ZNN' }}
+                <p v-if="isZnnToken(form.zenonToken)" class="h-4 text-xs text-muted-foreground">
+                  ZNN
+                </p>
+                <p v-else class="text-xs break-all text-warning">
+                  Not ZNN — {{ tokenFullName(form.zenonToken) }}
                 </p>
               </div>
             </div>
@@ -1102,6 +1320,23 @@ async function decode() {
             </div>
           </div>
 
+          <label
+            v-if="session.active.value && !willAutoAttachSession"
+            class="flex cursor-pointer items-start gap-2 rounded-md border border-border bg-muted/30 p-3 text-xs"
+          >
+            <input v-model="attachToSession" type="checkbox" class="mt-0.5 shrink-0" />
+            <span>
+              <template v-if="session.swapId.value">
+                Attach this new swap to your open session (replaces currently attached swap
+                <span class="font-mono">{{ session.swapId.value }}</span
+                >) and send hand-offs to that peer.
+              </template>
+              <template v-else>
+                Attach this new swap to your open session and send hand-offs to that peer.
+              </template>
+            </span>
+          </label>
+
           <!-- The warning that used to live here is now a question, asked
                before this form was ever reachable — see openNewSwapForm. A
                paragraph that is always on the page is one nobody reads, and it
@@ -1111,11 +1346,31 @@ async function decode() {
             <!-- Go refuses a create whose terms drifted from the offer either
                  way; this is only so the button stops looking available while
                  the panel above says why it is not. -->
-            <Button size="lg" :disabled="creating || termDrift.length > 0" @click="create">
+            <Button
+              size="lg"
+              :disabled="
+                creating || termDrift.length > 0 || (boardDrift.length > 0 && !boardDiffConfirmed)
+              "
+              @click="create"
+            >
               Create swap
             </Button>
             <p v-if="termDrift.length" class="text-xs text-destructive">
               Restore their terms, or drop their offer, before creating this.
+            </p>
+            <p
+              v-else-if="boardDrift.length && !boardDiffConfirmed"
+              class="text-xs text-destructive"
+            >
+              Review the differences from your board trade above and tick the confirmation box, or
+              drop their offer.
+            </p>
+            <p v-else-if="willAttachSession" class="text-xs text-muted-foreground">
+              {{
+                form.role === 'initiator'
+                  ? 'Builds the swap in your browser, attaches it to your open session, and sends your offer to that peer.'
+                  : 'Builds the swap in your browser and attaches it to your open session.'
+              }}
             </p>
             <p v-else class="text-xs text-muted-foreground">
               Nothing is sent anywhere. This builds the swap in your browser.

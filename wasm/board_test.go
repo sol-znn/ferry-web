@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -355,6 +356,10 @@ func TestPostValidationRefusesIncoherentTerms(t *testing.T) {
 		"no amount":          func(p *BoardPost) { p.AmountSats = 0 },
 		"negative amount":    func(p *BoardPost) { p.AmountSats = -1 },
 		"no zenon amount":    func(p *BoardPost) { p.ZenonAmt = "  " },
+		"zero zenon amount":  func(p *BoardPost) { p.ZenonAmt = "0.00" },
+		"nbsp zenon amount":  func(p *BoardPost) { p.ZenonAmt = "10\u00a0\u00a0" },
+		"text zenon amount":  func(p *BoardPost) { p.ZenonAmt = "10 ZNN" },
+		"huge zenon amount":  func(p *BoardPost) { p.ZenonAmt = strings.Repeat("9", 41) },
 		"negative zenon":     func(p *BoardPost) { p.ZenonAmt = "-5" },
 		"unknown network":    func(p *BoardPost) { p.Network = "dogecoin" },
 		"nonsense side":      func(p *BoardPost) { p.Side = Leg("sideways") },
@@ -1010,5 +1015,28 @@ func TestBoardTimesMustBePlausible(t *testing.T) {
 	old.CreatedAt = 1_000_000
 	if err := old.validate(); err == nil || !strings.Contains(err.Error(), "outside any time") {
 		t.Errorf("a post created before the board existed was accepted: %v", err)
+	}
+}
+
+// Legacy stored posts carrying amount formats that earlier builds accepted
+// (e.g. ".5", "10.", "+10") must still be withdrawable cleanly.
+func TestWithdrawNormalisesLegacyStoredAmounts(t *testing.T) {
+	store := NewStore(NewMemStorage())
+	api := &API{Store: store}
+	id := testIdentity(t)
+	if err := store.SaveIdentity(id); err != nil {
+		t.Fatalf("SaveIdentity: %v", err)
+	}
+	for i, legacyAmt := range []string{".5", "10.", "+10", "0.00", "10 ZNN"} {
+		post := samplePost(fmt.Sprintf("dead000%d", i))
+		post.ZenonAmt = legacyAmt
+		mine := &MyPost{Post: post, PublishedAt: time.Now().Add(-time.Minute).UTC()}
+		if err := store.SaveMyPost(mine); err != nil {
+			t.Fatalf("SaveMyPost(%q): %v", legacyAmt, err)
+		}
+		body := []byte(fmt.Sprintf(`{"id":%q}`, post.ID))
+		if _, err := handleBoardWithdraw(t.Context(), api, body); err != nil {
+			t.Errorf("withdraw failed for legacy amount %q: %v", legacyAmt, err)
+		}
 	}
 }

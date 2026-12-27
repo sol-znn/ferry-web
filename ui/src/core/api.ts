@@ -43,9 +43,17 @@ export const api = {
   create: (body: Record<string, unknown>, settings: Settings) =>
     wasmCall<Swap>('create', {...body, settings}),
 
-  counterparty: (id: string, pkhHex: string) => wasmCall<Swap>('counterparty', {id, pkhHex}),
+  counterparty: (id: string, pkhHex: string, opts?: {fromPeer?: boolean}) =>
+    wasmCall<Swap>('counterparty', opts?.fromPeer ? {id, pkhHex, fromPeer: true} : {id, pkhHex}),
 
   audit: (id: string, contractHex: string) => wasmCall<Swap>('audit', {id, contractHex}),
+
+  /**
+   * Persist that a Bitcoin wallet prompt is being opened to fund this contract,
+   * freezing the contract against concurrent pubkey-hash replacement while the
+   * prompt is open.
+   */
+  fundingIntent: (id: string) => wasmCall<Swap>('fundingIntent', {id}),
 
   /**
    * Record that a payment to the contract has been broadcast.

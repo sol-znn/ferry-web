@@ -17,14 +17,16 @@ import {
   formatRate,
   hasProof,
   rate,
+  satsPerToken,
   satsPerZnn,
   secondsLeft,
   shortKey,
   timeLeft,
+  tokenRate,
 } from '@/core/board'
 import {chainList, chainsForPost, missingChains, type ChainId} from '@/core/chains'
 import {useBoard} from '@/core/composables/useBoard'
-import {btc, isoUTC, tokenName} from '@/core/format'
+import {btc, formatZenonAmt, isZnnToken, isoUTC, tokenName} from '@/core/format'
 import {shortAddr} from '@/core/unisat'
 import type {Listing} from '@/types'
 
@@ -55,6 +57,9 @@ const board = useBoard()
 
 const post = computed(() => props.listing.post)
 const direction = computed(() => directionFor(post.value))
+const isZnn = computed(() => isZnnToken(post.value.zenonToken))
+const assetLabel = computed(() => tokenName(post.value.zenonToken))
+const displayZenonAmt = computed(() => formatZenonAmt(post.value.zenonAmt))
 
 /**
  * Whether this offer's author is at a keyboard.
@@ -68,11 +73,12 @@ const direction = computed(() => directionFor(post.value))
 const presence = computed(() => board.presenceOf(props.listing.author, props.nowMs))
 
 /** What the reader would be doing, in the fewest words that are still exact. */
-const headline = computed(() =>
-  direction.value === 'buy-znn'
-    ? {verb: 'Buy ZNN', detail: 'you pay BTC, they pay ZNN'}
-    : {verb: 'Sell ZNN', detail: 'you pay ZNN, they pay BTC'},
-)
+const headline = computed(() => {
+  const asset = assetLabel.value
+  return direction.value === 'buy-znn'
+    ? {verb: `Buy ${asset}`, detail: `you pay BTC, they pay ${asset}`}
+    : {verb: `Sell ${asset}`, detail: `you pay ${asset}, they pay BTC`}
+})
 
 const soon = computed(
   () => secondsLeft(post.value, props.nowMs) <= EXPIRING_SOON_SECONDS && !props.listing.expired,
@@ -126,6 +132,7 @@ const missing = computed(() => missingChains(chainsForPost(post.value), props.pr
         </span>
         <span class="text-xs text-muted-foreground">{{ headline.detail }}</span>
 
+        <Badge v-if="!isZnn" variant="warning">not ZNN</Badge>
         <Badge v-if="post.status === 'taken'" variant="pending">taken</Badge>
         <Badge v-else-if="post.status === 'done'" variant="outline">done</Badge>
         <Badge v-else-if="post.status === 'void'" variant="outline">withdrawn</Badge>
@@ -136,14 +143,29 @@ const missing = computed(() => missingChains(chainsForPost(post.value), props.pr
       <div class="flex flex-wrap items-baseline gap-x-4 gap-y-1">
         <span class="font-mono text-sm">{{ btc(post.amountSats) }}</span>
         <ArrowRightLeftIcon class="size-3 shrink-0 text-muted-foreground" />
-        <span class="font-mono text-sm">
-          {{ post.zenonAmt }} {{ tokenName(post.zenonToken) }}
-        </span>
-        <span class="font-mono text-xs text-muted-foreground">
+        <span class="font-mono text-sm break-all">{{ displayZenonAmt }} {{ assetLabel }}</span>
+        <span v-if="isZnn" class="font-mono text-xs text-muted-foreground">
           {{ formatRate(rate(post)) }} ZNN/BTC
           <span class="opacity-70">· {{ formatRate(satsPerZnn(post)) }} sat/ZNN</span>
         </span>
+        <span v-else class="font-mono text-xs text-muted-foreground">
+          {{ formatRate(tokenRate(post)) }} {{ assetLabel }}/BTC
+          <span class="opacity-70"
+            >· {{ formatRate(satsPerToken(post)) }} sat/{{ assetLabel }}</span
+          >
+        </span>
       </div>
+
+      <p
+        v-if="!isZnn"
+        class="inline-flex flex-wrap items-start gap-1 rounded border border-warning/50 bg-warning/10 px-2 py-1 text-xs text-warning"
+      >
+        <TriangleAlertIcon class="mt-0.5 size-3 shrink-0" />
+        <span class="min-w-0 flex-1">
+          Not ZNN — custom ZTS token:
+          <code class="font-mono break-all text-foreground">{{ post.zenonToken }}</code>
+        </span>
+      </p>
 
       <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
         <span v-if="bandLabel(post)" class="font-mono">{{ bandLabel(post) }}</span>

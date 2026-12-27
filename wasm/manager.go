@@ -366,6 +366,19 @@ func (m *Manager) Create(p CreateParams) (*Swap, error) {
 // SetCounterpartyPKH supplies the other side's pubkey hash and builds the
 // contract. Used by the side that funds the Bitcoin contract.
 func (m *Manager) SetCounterpartyPKH(id, pkhHex string) (*Swap, error) {
+	return m.setCounterpartyPKH(id, pkhHex, false)
+}
+
+// SetCounterpartyPKHFromPeer applies a counterparty pubkey hash delivered over
+// a session. Unlike a manual update, once a contract has already been built and
+// shown for payment, a different pubkey hash from the peer is refused so the
+// peer cannot silently swap the contract after the user paid from an external
+// wallet or while a wallet prompt is open.
+func (m *Manager) SetCounterpartyPKHFromPeer(id, pkhHex string) (*Swap, error) {
+	return m.setCounterpartyPKH(id, pkhHex, true)
+}
+
+func (m *Manager) setCounterpartyPKH(id, pkhHex string, fromPeer bool) (*Swap, error) {
 	sw, err := m.Store.Load(id)
 	if err != nil {
 		return nil, err
@@ -390,10 +403,46 @@ func (m *Manager) SetCounterpartyPKH(id, pkhHex string) (*Swap, error) {
 			"different address, under the same funding. If the counterparty needs a different "+
 			"key, that is a new swap", why, hex.EncodeToString(sw.CounterpartyPKH), hex.EncodeToString(pkh))
 	}
+	// Once a contract address has been built and shown to the user, a peer
+	// session message must never silently replace it with a different pubkey
+	// hash (the user may already have paid the shown address from an external
+	// wallet).
+	if fromPeer && len(sw.Contract) > 0 {
+		return nil, fmt.Errorf("refused peer pubkey hash %s: contract %s is already built for "+
+			"pubkey hash %s and may already have been paid from an external wallet. Start a new "+
+			"swap if the counterparty needs a different key",
+			hex.EncodeToString(pkh), sw.ContractAddr, hex.EncodeToString(sw.CounterpartyPKH))
+	}
 	sw.CounterpartyPKH = pkh
 	if err := sw.BuildSwapContract(); err != nil {
 		return nil, err
 	}
+	if err := m.Store.Save(sw); err != nil {
+		return nil, err
+	}
+	return sw, nil
+}
+
+// RecordFundingIntent marks that this browser is handing the contract address
+// to a Bitcoin wallet prompt to fund it, freezing the contract against any
+// concurrent pubkey-hash replacement while the prompt is open.
+func (m *Manager) RecordFundingIntent(id string) (*Swap, error) {
+	sw, err := m.Store.Load(id)
+	if err != nil {
+		return nil, err
+	}
+	if sw.Leg != LegSend {
+		return nil, errors.New("only the side funding the Bitcoin contract records funding intent")
+	}
+	if len(sw.Contract) == 0 || sw.ContractAddr == "" {
+		return nil, errors.New("the Bitcoin contract has not been built yet")
+	}
+	if sw.FundingIntentAt != nil {
+		return sw, nil
+	}
+	now := time.Now().UTC()
+	sw.FundingIntentAt = &now
+	sw.log("prepared Bitcoin wallet funding for %s; contract is now frozen against changes", sw.ContractAddr)
 	if err := m.Store.Save(sw); err != nil {
 		return nil, err
 	}

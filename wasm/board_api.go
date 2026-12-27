@@ -483,6 +483,14 @@ func handleBoardWithdraw(_ context.Context, a *API, body []byte) (any, error) {
 	}
 
 	post := mine.Post
+	// Normalise any legacy amount formatting (e.g. ".5", "10.", "+10", or
+	// malformed/zero legacy strings) saved by an older build so an existing
+	// post can always be withdrawn cleanly.
+	if norm := normalDecimal(post.ZenonAmt); norm != "" && canonicalZenonAmount(norm) == nil && !zeroAmount(norm) {
+		post.ZenonAmt = norm
+	} else if canonicalZenonAmount(post.ZenonAmt) != nil || zeroAmount(post.ZenonAmt) || len(post.ZenonAmt) > 40 {
+		post.ZenonAmt = "1"
+	}
 	post.Status = StatusVoid
 	if req.Done {
 		post.Status = StatusDone

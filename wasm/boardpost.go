@@ -218,8 +218,14 @@ func (p BoardPost) validate() error {
 	if strings.TrimSpace(p.ZenonAmt) == "" {
 		return errors.New("a board post needs a Zenon amount — it is half the trade")
 	}
-	if normalDecimal(p.ZenonAmt) == "" || strings.ContainsAny(p.ZenonAmt, "-eE") {
-		return fmt.Errorf("%q is not a Zenon amount this can read", p.ZenonAmt)
+	if len(p.ZenonAmt) > 40 {
+		return fmt.Errorf("that Zenon amount is %d characters and the limit is 40", len(p.ZenonAmt))
+	}
+	if err := canonicalZenonAmount(p.ZenonAmt); err != nil {
+		return err
+	}
+	if zeroAmount(p.ZenonAmt) {
+		return errors.New("a board post's Zenon amount cannot be zero")
 	}
 	if p.ZenonToken != "" {
 		if _, err := znn.ParseTokenStandard(p.ZenonToken); err != nil {

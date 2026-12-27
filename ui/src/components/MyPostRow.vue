@@ -10,8 +10,15 @@ import {
 } from '@lucide/vue'
 import {Badge, Button} from 'nom-ui'
 import InfoTip from './InfoTip.vue'
-import {EXPIRING_SOON_SECONDS, formatRate, rate, secondsLeft, timeLeft} from '@/core/board'
-import {btc, isoUTC, tokenName} from '@/core/format'
+import {
+  EXPIRING_SOON_SECONDS,
+  formatRate,
+  rate,
+  secondsLeft,
+  timeLeft,
+  tokenRate,
+} from '@/core/board'
+import {btc, formatZenonAmt, isZnnToken, isoUTC, tokenName} from '@/core/format'
 import type {MyPost} from '@/types'
 
 // One of your own posts.
@@ -29,6 +36,9 @@ const props = defineProps<{entry: MyPost; nowMs: number; busy?: boolean}>()
 defineEmits<{edit: [MyPost]; renew: [MyPost]; withdraw: [MyPost]; forget: [MyPost]}>()
 
 const post = computed(() => props.entry.post)
+const isZnn = computed(() => isZnnToken(post.value.zenonToken))
+const assetLabel = computed(() => tokenName(post.value.zenonToken))
+const displayZenonAmt = computed(() => formatZenonAmt(post.value.zenonAmt))
 const expired = computed(() => secondsLeft(post.value, props.nowMs) <= 0)
 /** Live on the open board — what the row's own styling reflects. */
 const standing = computed(() => post.value.status === 'open' && !expired.value)
@@ -57,8 +67,9 @@ const soon = computed(
     <div class="grid min-w-0 gap-1.5">
       <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
         <span class="text-sm font-semibold">
-          {{ post.side === 'send' ? 'You pay BTC' : 'You pay ZNN' }}
+          {{ post.side === 'send' ? 'You pay BTC' : `You pay ${assetLabel}` }}
         </span>
+        <Badge v-if="!isZnn" variant="warning">not ZNN</Badge>
         <Badge v-if="post.status === 'open' && !expired" variant="success">live</Badge>
         <Badge v-else-if="post.status === 'taken'" variant="pending">taken</Badge>
         <Badge v-else-if="post.status === 'done'" variant="outline">done</Badge>
@@ -75,9 +86,12 @@ const soon = computed(
       <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
         <span class="font-mono text-sm">{{ btc(post.amountSats) }}</span>
         <ArrowRightLeftIcon class="size-3 shrink-0 text-muted-foreground" />
-        <span class="font-mono text-sm">{{ post.zenonAmt }} {{ tokenName(post.zenonToken) }}</span>
-        <span class="font-mono text-xs text-muted-foreground">
+        <span class="font-mono text-sm break-all">{{ displayZenonAmt }} {{ assetLabel }}</span>
+        <span v-if="isZnn" class="font-mono text-xs text-muted-foreground">
           {{ formatRate(rate(post)) }} ZNN/BTC
+        </span>
+        <span v-else class="font-mono text-xs text-muted-foreground">
+          {{ formatRate(tokenRate(post)) }} {{ assetLabel }}/BTC
         </span>
         <span
           class="inline-flex items-center gap-1 text-xs"
@@ -88,6 +102,10 @@ const soon = computed(
           {{ timeLeft(post, nowMs) }}
         </span>
       </div>
+
+      <p v-if="!isZnn" class="font-mono text-xs break-all text-warning">
+        Not ZNN — {{ post.zenonToken }}
+      </p>
 
       <p v-if="post.note" class="text-xs break-words text-muted-foreground">{{ post.note }}</p>
     </div>

@@ -3,6 +3,7 @@ import {api} from '@/core/api'
 import {RelayPool, type AcceptEvent, type NostrEvent, type RelayStatus} from '@/core/nostr'
 import {isStaleWrite} from '@/core/wasm'
 import {owed, type HandoffType} from '@/core/handoffs'
+import {sanitizeChainForPeer} from '@/core/session-guards'
 import {useFerry} from '@/core/composables/useFerry'
 import {syncNow} from '@/core/composables/useAutoRefresh'
 import {useSettings} from '@/core/composables/useSettings'
@@ -67,6 +68,9 @@ const swapId = ref('')
 const ourRole = ref<Role | ''>('')
 /** An offer that arrived and is waiting to be decoded into the create form. */
 const pendingOffer = ref('')
+/** Session room id that delivered `pendingOffer`, so cross-room provenance
+ *  cannot confuse an offer from one peer with a later session. */
+const pendingOfferRoomId = ref('')
 
 /**
  * A trade agreed on the board, waiting for the swaps page to be built from it.
@@ -103,6 +107,31 @@ export interface PendingTrade {
 }
 
 const pendingTrade = ref<PendingTrade | null>(null)
+
+/**
+ * The board trade agreed for the current session, retained in module state so
+ * navigating to another page (/board, /docs) and back while waiting for the
+ * peer's offer never discards the agreed terms or disables the drift check.
+ * Cleared when the swap is created, the user abandons it, or the session ends.
+ */
+export interface AgreedBoardTrade {
+  trade: PendingTrade
+  roomId: string
+}
+const agreedTrade = ref<AgreedBoardTrade | null>(null)
+
+function setAgreedTrade(trade: PendingTrade) {
+  agreedTrade.value = {trade: {...trade}, roomId: room.value?.roomId ?? ''}
+}
+
+function clearAgreedTrade() {
+  agreedTrade.value = null
+}
+
+function clearPendingOffer() {
+  pendingOffer.value = ''
+  pendingOfferRoomId.value = ''
+}
 
 /**
  * Where the other side wants each half paid, as last stated over this session.
@@ -257,6 +286,11 @@ async function join(code?: string, attachTo?: string) {
     leave()
     const r = await api.sessionNew(code)
     room.value = r
+    // Keep agreedTrade if rejoining the same room (e.g. after a brief drop),
+    // and clear it when opening a different room.
+    if (agreedTrade.value && agreedTrade.value.roomId !== r.roomId) {
+      agreedTrade.value = null
+    }
     swapId.value = attachTo ?? ''
     lines.value = []
     peers.value = []
@@ -306,7 +340,10 @@ async function announce() {
   const {body: settings} = useSettings()
   let chain
   try {
-    chain = (await api.chainId(settings.value)).mine
+    const raw = (await api.chainId(settings.value)).mine
+    // Never leak local error strings (which include custom node URLs,
+    // hostnames, or ports) to the counterparty over a session.
+    chain = sanitizeChainForPeer(raw)
   } catch {
     // A browser with no reachable node can still run a session; it simply
     // cannot prove which chain it is on, and the other side is told that.
@@ -337,6 +374,11 @@ function leave() {
   const p = pool.value
   room.value = null
   pool.value = null
+  swapId.value = ''
+  ourRole.value = ''
+  pendingOffer.value = ''
+  pendingOfferRoomId.value = ''
+  peerAddresses.value = null
   relays.value = []
   peers.value = []
   published.value = {}
@@ -619,6 +661,7 @@ async function receive(ev: NostrEvent, acceptEvent: AcceptEvent) {
       break
     case 'offer':
       pendingOffer.value = msg.offer ?? ''
+      pendingOfferRoomId.value = targetRoom.roomId
       say('in', 'They sent their offer — it is ready to decode into the new-swap form.')
       break
     case 'addresses':
@@ -630,8 +673,8 @@ async function receive(ev: NostrEvent, acceptEvent: AcceptEvent) {
       // ordinary path.
       //
       // So this is a head start on the one field the other side cannot fill in
-      // for you, and it is overwritten by the signed offer exactly as the
-      // board's own `pendingTrade` is.
+      // for you, and it is overwritten by their offer once decoded and checked
+      // against the board terms.
       peerAddresses.value = {
         btc: (msg.btcAddr ?? '').trim(),
         znn: (msg.zenonAddr ?? '').trim(),
@@ -640,7 +683,7 @@ async function receive(ev: NostrEvent, acceptEvent: AcceptEvent) {
       break
     case 'pkh':
       await applyValue(`their pubkey hash ${short(msg.pkhHex)}`, () =>
-        api.counterparty(swapId.value, msg.pkhHex ?? ''),
+        api.counterparty(swapId.value, msg.pkhHex ?? '', {fromPeer: true}),
       )
       break
     case 'contract':
@@ -713,7 +756,12 @@ export function useSession() {
     swapId,
     ourRole,
     pendingOffer,
+    pendingOfferRoomId,
     pendingTrade,
+    agreedTrade,
+    setAgreedTrade,
+    clearAgreedTrade,
+    clearPendingOffer,
     peerAddresses,
     changed,
     peers,

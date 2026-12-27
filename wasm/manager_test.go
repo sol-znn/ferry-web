@@ -1194,6 +1194,70 @@ func TestCounterpartyPKHFreezesOnceFunded(t *testing.T) {
 	}
 }
 
+// F-95c8737078 & F-6ded02a044:
+//   - Once a LegSend contract has been built and shown, a peer session message
+//     (SetCounterpartyPKHFromPeer / handleCounterparty with fromPeer=true) MUST
+//     NOT silently replace it with a different pubkey hash (only an identical
+//     resend is accepted).
+//   - Calling RecordFundingIntent (persisted before opening the Bitcoin wallet
+//     prompt) freezes ContractCommitted() so neither peer nor manual PKH
+//     updates can replace the contract while the wallet prompt is open.
+func TestPeerCannotReplaceBuiltContractAndFundingIntentFreezesIt(t *testing.T) {
+	store := NewStore(NewMemStorage())
+	m := &Manager{Store: store, Chain: &stubBackend{feeRate: 2}, Network: "regtest"}
+	api := &API{Store: store}
+	sw, err := m.Create(CreateParams{Role: RoleInitiator, Leg: LegSend, AmountSats: 400_000, DestAddr: regtestDest})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	a, b := mustKey(t), mustKey(t)
+
+	// 1. First peer PKH builds the contract.
+	built, err := m.SetCounterpartyPKHFromPeer(sw.ID, a.PKHHex())
+	if err != nil || len(built.Contract) == 0 {
+		t.Fatalf("first SetCounterpartyPKHFromPeer: sw=%+v err=%v", built, err)
+	}
+	// Identical resend from peer is still accepted as a no-op.
+	if same, err := m.SetCounterpartyPKHFromPeer(sw.ID, a.PKHHex()); err != nil || !bytes.Equal(same.Contract, built.Contract) {
+		t.Fatalf("identical peer PKH resend failed: err=%v", err)
+	}
+	// Different PKH from peer over handleCounterparty(fromPeer=true) MUST BE REFUSED
+	// even before any FundingBroadcast or Funding exists (user may have paid from an external wallet).
+	peerBody, _ := json.Marshal(map[string]any{"id": sw.ID, "pkhHex": b.PKHHex(), "fromPeer": true})
+	if _, err := handleCounterparty(t.Context(), api, peerBody); err == nil || !strings.Contains(err.Error(), "refused peer pubkey hash") {
+		t.Fatalf("handleCounterparty(fromPeer=true) replaced built contract: %v", err)
+	}
+	afterPeer, _ := store.Load(sw.ID)
+	if !bytes.Equal(afterPeer.Contract, built.Contract) {
+		t.Fatal("refused peer PKH modified contract")
+	}
+
+	// 2. Recording funding intent (before opening UniSat prompt) marks ContractCommitted
+	// and refuses even a manual SetCounterpartyPKH.
+	intentBody, _ := json.Marshal(map[string]any{"id": sw.ID})
+	if _, err := handleFundingIntent(t.Context(), api, intentBody); err != nil {
+		t.Fatalf("handleFundingIntent: %v", err)
+	}
+	withIntent, _ := store.Load(sw.ID)
+	if committed, why := withIntent.ContractCommitted(); !committed || !strings.Contains(why, "wallet") {
+		t.Fatalf("FundingIntent did not commit contract: committed=%v why=%q", committed, why)
+	}
+	if !view(withIntent).FundingIntent {
+		t.Fatal("view().FundingIntent was false after RecordFundingIntent")
+	}
+	if _, err := m.SetCounterpartyPKH(sw.ID, b.PKHHex()); err == nil || !strings.Contains(err.Error(), "cannot change now") {
+		t.Fatalf("manual SetCounterpartyPKH replaced contract after FundingIntent: %v", err)
+	}
+	// Funding intent on receive leg is refused.
+	recvSw, err := m.Create(CreateParams{Role: RoleInitiator, Leg: LegReceive, AmountSats: 400_000, DestAddr: regtestDest})
+	if err != nil {
+		t.Fatalf("Create receive: %v", err)
+	}
+	if _, err := m.RecordFundingIntent(recvSw.ID); err == nil {
+		t.Fatal("RecordFundingIntent succeeded on LegReceive")
+	}
+}
+
 // A funding is bound to the script the chain says it pays. A contract swapped
 // out from under it -- however it got there -- is caught before a signature is
 // made; a record from before the binding gets it filled in from the chain, and
