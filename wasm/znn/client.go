@@ -466,8 +466,8 @@ func (c *Client) Verify(info *HtlcInfo, want VerifyParams) error {
 	if want.MaxKeyMaxSize > 0 && info.KeyMaxSize > want.MaxKeyMaxSize {
 		problems = append(problems, fmt.Sprintf(
 			"keyMaxSize is %d, must be at most %d so the counterparty cannot unlock Zenon with "+
-				"a preimage longer than Bitcoin's %d-byte limit (znn-cli hardcodes 255; use the "+
-				"Syrius wallet button instead)",
+				"a preimage longer than Bitcoin's %d-byte limit (this HTLC is already locked "+
+				"on-chain -- do not create another; reclaim it after expiry)",
 			info.KeyMaxSize, want.MaxKeyMaxSize, want.MaxKeyMaxSize))
 	}
 	if want.SecretHashHex != "" {

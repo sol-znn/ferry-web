@@ -2,15 +2,20 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
+	"github.com/btcsuite/btcd/wire"
 	"github.com/zenon/ferry-web/wasm/chain"
 	"github.com/zenon/ferry-web/wasm/znn"
 )
@@ -697,8 +702,286 @@ func TestLegacyContractBlockedForParticipantButRecoverable(t *testing.T) {
 		t.Fatalf("FundingCommitBlocker did not flag legacy contract: %q", blocker)
 	}
 	plan := &walletBlockPlan{Action: "create", Block: newWalletBlock(1, f03Mine)}
-	if err := planCreate(t.Context(), m, sw, f03Mine, &znn.Momentum{Timestamp: time.Now().Unix()}, plan); err == nil {
-		t.Fatal("planCreate allowed locking ZNN against a legacy exact-32 Bitcoin contract")
+	if err := planCreate(t.Context(), m, sw, f03Mine, &znn.Momentum{Timestamp: time.Now().Unix()}, plan); err == nil || !strings.Contains(err.Error(), "exact 32-byte") {
+		t.Fatalf("planCreate error = %v, want exact 32-byte legacy refusal", err)
+	}
+}
+
+// Raw script-engine check (bypassing BuildRedeem's Go length guard) proving the
+// bounded contract script itself rejects a 33-byte preimage under
+// StandardVerifyFlags while accepting a 32-byte preimage.
+func TestBoundedContractScriptRejects33BytePreimageInVM(t *testing.T) {
+	refund, redeem := mustKey(t), mustKey(t)
+	longSecret := bytes.Repeat([]byte{0x42}, 33)
+	hash := SHA256(longSecret)
+	contract, err := BuildContract(refund.PKH, redeem.PKH, 1_750_000_000, hash)
+	if err != nil {
+		t.Fatalf("BuildContract: %v", err)
+	}
+	p2sh, err := contractPkScript(contract, &chaincfg.RegressionNetParams)
+	if err != nil {
+		t.Fatalf("contractPkScript: %v", err)
+	}
+	tx := wire.NewMsgTx(wire.TxVersion)
+	tx.AddTxIn(wire.NewTxIn(wire.NewOutPoint(&chainhash.Hash{0xaa}, 0), nil, nil))
+	tx.AddTxOut(wire.NewTxOut(390_000, p2sh))
+	sig, err := txscript.RawTxInSignature(tx, 0, contract, txscript.SigHashAll, redeem.PrivKey())
+	if err != nil {
+		t.Fatalf("RawTxInSignature: %v", err)
+	}
+	sigScript, err := txscript.NewScriptBuilder().
+		AddData(sig).
+		AddData(redeem.Pub).
+		AddData(longSecret).
+		AddOp(txscript.OP_TRUE).
+		AddData(contract).
+		Script()
+	if err != nil {
+		t.Fatalf("ScriptBuilder: %v", err)
+	}
+	tx.TxIn[0].SignatureScript = sigScript
+	vm, err := txscript.NewEngine(p2sh, tx, 0, txscript.StandardVerifyFlags, nil, nil, 400_000, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	if err := vm.Execute(); err == nil {
+		t.Fatal("Bitcoin script VM accepted a 33-byte preimage on the bounded contract")
+	}
+}
+
+// Finding a participant's own already-locked HTLC that fails verification (for
+// example one created with znn-cli's hardcoded keyMaxSize=255) must still
+// record its HtlcID as unverified so planCreate refuses to lock a second ZNN
+// HTLC under the same hashlock.
+func TestFindZenonHtlcRecordsOwnInvalidHtlcToBlockDoubleCreate(t *testing.T) {
+	_, hash, _ := NewSecret()
+	htlcID := strings.Repeat("c4", 32)
+	payeeBytes, err := znn.ParseAddress(f03Attacker)
+	if err != nil {
+		t.Fatalf("ParseAddress: %v", err)
+	}
+	createData, err := znn.PackCreate(payeeBytes, time.Now().Add(20*time.Hour).Unix(), 1, 255, hash)
+	if err != nil {
+		t.Fatalf("PackCreate: %v", err)
+	}
+	now := time.Now().Unix()
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		reply := func(res any) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": res})
+		}
+		switch req.Method {
+		case "ledger.getAccountBlocksByPage":
+			reply(map[string]any{
+				"list": []map[string]any{{
+					"hash":      htlcID,
+					"toAddress": znn.HtlcContractAddress,
+					"address":   f03Mine,
+					"data":      base64.StdEncoding.EncodeToString(createData),
+					"height":    1,
+				}},
+				"count": 1,
+				"more":  false,
+			})
+		case "embedded.htlc.getById":
+			reply(map[string]any{
+				"id":             htlcID,
+				"timeLocked":     f03Mine,
+				"hashLocked":     f03Attacker,
+				"tokenStandard":  znn.ZnnTokenStandard,
+				"amount":         "1000000000",
+				"expirationTime": now + 20*3600,
+				"hashType":       1,
+				"keyMaxSize":     255,
+				"hashLock":       base64.StdEncoding.EncodeToString(hash),
+			})
+		case "ledger.getFrontierMomentum":
+			reply(map[string]any{"timestamp": now, "height": 100})
+		case "embedded.token.getByZts":
+			reply(map[string]any{"tokenStandard": znn.ZnnTokenStandard, "decimals": 8, "symbol": "ZNN"})
+		default:
+			reply(nil)
+		}
+	}))
+	t.Cleanup(node.Close)
+
+	refundKey, redeemKey := mustKey(t), mustKey(t)
+	lockFuture := now + 48*3600
+	contract, err := BuildContract(refundKey.PKH, redeemKey.PKH, lockFuture, hash)
+	if err != nil {
+		t.Fatalf("BuildContract: %v", err)
+	}
+	addr, _ := ContractAddress(contract, &chaincfg.RegressionNetParams)
+	pkScript, _ := contractPkScript(contract, &chaincfg.RegressionNetParams)
+	funding := FundingOutput{
+		TxID: strings.Repeat("55", 32), Vout: 0, Value: 400_000,
+		Confirmed: true, BlockHeight: 99, Confirmations: 2,
+		PkScriptHex: hex.EncodeToString(pkScript),
+	}
+	m := newManager(t, &stubBackend{
+		feeRate: 2,
+		utxos: []chain.UTXO{{
+			TxID: funding.TxID, Vout: 0, Value: 400_000,
+			Status: chain.Status{Confirmed: true, BlockHeight: 99},
+		}},
+	})
+	m.Znn = znn.New(node.URL)
+
+	sw := &Swap{
+		ID: "deadbeef00000003", Network: "regtest", Role: RoleParticipant, Leg: LegReceive,
+		State: StateFunded, Key: redeemKey, CounterpartyPKH: refundKey.PKH,
+		SecretHash: hash, LockTime: lockFuture, Contract: contract,
+		ContractAddr: addr.String(), AmountSats: 400_000, DestAddr: regtestDest,
+		Funding: &funding,
+		Zenon: ZenonLeg{
+			SelfAddress: f03Mine, PeerAddress: f03Attacker,
+			TokenStandard: znn.ZnnTokenStandard, AmountDisplay: "10",
+			ExpirationSeconds: 20 * 3600,
+		},
+	}
+	if err := m.Store.Save(sw); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	got, _, verr := m.FindZenonHtlc(t.Context(), sw.ID)
+	if verr == nil || !strings.Contains(verr.Error(), "keyMaxSize") {
+		t.Fatalf("FindZenonHtlc err = %v, want keyMaxSize rejection", verr)
+	}
+	if got == nil || got.Zenon.HtlcID != htlcID || got.Zenon.Verified {
+		t.Fatalf("FindZenonHtlc did not record own invalid HTLC as unverified: got=%+v", got)
+	}
+
+	reloaded, err := m.Store.Load(sw.ID)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if reloaded.Zenon.HtlcID != htlcID {
+		t.Fatalf("stored HtlcID = %q, want %q", reloaded.Zenon.HtlcID, htlcID)
+	}
+	plan := &walletBlockPlan{Action: "create", Block: newWalletBlock(1, f03Mine)}
+	if err := planCreate(t.Context(), m, reloaded, f03Mine, &znn.Momentum{Timestamp: now}, plan); err == nil || !strings.Contains(err.Error(), "already has a Zenon HTLC") {
+		t.Fatalf("planCreate after FindZenonHtlc err = %v, want already-has-HTLC refusal", err)
+	}
+}
+
+// An oversized (>32-byte) preimage matching the swap's hash in a Zenon unlock
+// call must be surfaced explicitly in both Refresh (logged once, not misreported
+// as "not unlocked yet") and VerifyZenon (on the missing-entry recovery path).
+func TestOversizedPreimageSurfacedInRefreshAndVerifyZenon(t *testing.T) {
+	oversized := bytes.Repeat([]byte{0x77}, 40)
+	hash := SHA256(oversized)
+	htlcID := strings.Repeat("d5", 32)
+	unlockData, err := znn.PackUnlock(bytes.Repeat([]byte{0xd5}, 32), oversized)
+	if err != nil {
+		t.Fatalf("PackUnlock: %v", err)
+	}
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any               `json:"id"`
+			Method string            `json:"method"`
+			Params []json.RawMessage `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		reply := func(res any) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": res})
+		}
+		switch req.Method {
+		case "embedded.htlc.getById":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"error": map[string]any{"code": -32000, "message": "data non existent"},
+			})
+		case "ledger.getAccountBlockByHash":
+			reply(map[string]any{
+				"hash":      htlcID,
+				"toAddress": znn.HtlcContractAddress,
+				"address":   f03Mine,
+				"height":    1,
+				"confirmationDetail": map[string]any{
+					"momentumHeight":    50,
+					"momentumTimestamp": time.Now().Unix() - 60,
+				},
+			})
+		case "ledger.getAccountBlocksByPage":
+			var addr string
+			if len(req.Params) > 0 {
+				_ = json.Unmarshal(req.Params[0], &addr)
+			}
+			if addr == f03Attacker {
+				reply(map[string]any{
+					"list": []map[string]any{{
+						"hash":      strings.Repeat("e6", 32),
+						"toAddress": znn.HtlcContractAddress,
+						"address":   f03Attacker,
+						"data":      base64.StdEncoding.EncodeToString(unlockData),
+						"height":    1,
+					}},
+					"count": 1,
+					"more":  false,
+				})
+				return
+			}
+			reply(map[string]any{"list": []any{}, "count": 0, "more": false})
+		default:
+			reply(nil)
+		}
+	}))
+	t.Cleanup(node.Close)
+
+	refundKey, redeemKey := mustKey(t), mustKey(t)
+	lockFuture := time.Now().Add(48 * time.Hour).Unix()
+	contract, err := BuildContract(refundKey.PKH, redeemKey.PKH, lockFuture, hash)
+	if err != nil {
+		t.Fatalf("BuildContract: %v", err)
+	}
+	addr, _ := ContractAddress(contract, &chaincfg.RegressionNetParams)
+
+	m := newManager(t, &stubBackend{feeRate: 2})
+	m.Znn = znn.New(node.URL)
+	sw := &Swap{
+		ID: "deadbeef00000004", Network: "regtest", Role: RoleParticipant, Leg: LegReceive,
+		State: StateFunded, Key: redeemKey, CounterpartyPKH: refundKey.PKH,
+		SecretHash: hash, AmountSats: 400_000,
+		LockTime: lockFuture, Contract: contract, ContractAddr: addr.String(),
+		Zenon: ZenonLeg{
+			SelfAddress: f03Mine, PeerAddress: f03Attacker, HtlcID: htlcID,
+		},
+	}
+	if err := m.Store.Save(sw); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	// Refresh surfaces the oversized preimage once and does NOT log the normal
+	// "watching ... not unlocked yet" note.
+	ref1, err := m.Refresh(t.Context(), sw.ID)
+	if err != nil {
+		t.Fatalf("Refresh 1: %v", err)
+	}
+	ref2, err := m.Refresh(t.Context(), sw.ID)
+	if err != nil {
+		t.Fatalf("Refresh 2: %v", err)
+	}
+	var warnCount int
+	for _, ev := range ref2.Events {
+		if strings.Contains(ev.Message, "exceeds Bitcoin's 32-byte script limit") {
+			warnCount++
+		}
+		if ev.Message == noPreimageYetNote {
+			t.Fatalf("Refresh logged normal noPreimageYetNote despite oversized preimage: %v", ref1.Events)
+		}
+	}
+	if warnCount != 1 {
+		t.Fatalf("oversized preimage warning logged %d times across two refreshes, want 1", warnCount)
+	}
+
+	// VerifyZenon on the missing entry also surfaces ErrPreimageTooLong.
+	_, _, verr := m.VerifyZenon(t.Context(), sw.ID, htlcID)
+	if verr == nil || !strings.Contains(verr.Error(), "exceeds Bitcoin's 32-byte script limit") {
+		t.Fatalf("VerifyZenon err = %v, want oversized preimage explanation", verr)
 	}
 }
 

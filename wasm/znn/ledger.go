@@ -346,8 +346,10 @@ func scanForPreimage(data, secretHash []byte) ([]byte, error) {
 		sum := sha256.Sum256(pre)
 		if bytes.Equal(sum[:], secretHash) {
 			if len(pre) > HashLockSize {
-				return nil, fmt.Errorf("%w: the Zenon unlock revealed a %d-byte preimage matching "+
-					"this swap's hash, which Bitcoin's 32-byte script limit cannot redeem",
+				return nil, fmt.Errorf("%w: an unlock call carried a %d-byte preimage matching "+
+					"this swap's hash, which exceeds Bitcoin's 32-byte script limit (if your "+
+					"HTLC has keyMaxSize 32, Zenon rejected that unlock and your ZNN is still "+
+					"locked and reclaimable; if keyMaxSize is larger, Bitcoin cannot redeem with it)",
 					ErrPreimageTooLong, len(pre))
 			}
 			return pre, nil

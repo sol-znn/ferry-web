@@ -345,10 +345,12 @@ Side A sends BTC and receives ZNN. Side B sends ZNN and receives BTC.
     match. Syrius opens its own window; read the block there before approving.
     - The expiry should be around 24 hours: the Bitcoin leg is the initiator's
       here, so the Zenon leg is the participant's and expires first.
-    - Cross-check the printed command: switch on **Show CLI commands** and
-      confirm the `znn-cli htlc.create` line carries hash type `1`, the agreed
-      token and amount, A's Zenon address as the recipient, and the swap's
-      secret hash.
+    - Cross-check the printed commands: switch on **Show CLI commands** and
+      confirm no runnable `znn-cli htlc.create` command is printed for this
+      leg (it answers Bitcoin funding, and `znn-cli` hardcodes `keyMaxSize=255`),
+      while the block preview in the Syrius wallet panel shows hash type `1`,
+      `keyMaxSize` `32`, the agreed token and amount, A's Zenon address as the
+      recipient, and the swap's secret hash.
 14. **Pass:** the card records the transaction hash as the HTLC id without you
     copying anything, and shows it as pending for a momentum or two before it
     verifies. Reload the page here — the id must survive.

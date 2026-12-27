@@ -433,10 +433,16 @@ func (m *Manager) AuditContract(id, contractHex string) (*Swap, error) {
 		return nil, fmt.Errorf("contract %w", err)
 	}
 	if details.ExactSecretSize && sw.Role == RoleParticipant {
+		if bytes.Equal(contract, sw.Contract) {
+			return nil, errors.New("this swap's Bitcoin contract requires an exact 32-byte preimage " +
+				"(OP_SIZE 32 OP_EQUALVERIFY), but Zenon's HTLC contract enforces keyMaxSize only as an " +
+				"upper bound and accepts shorter preimages. Do not lock ZNN against it; start a new " +
+				"swap with a contract that accepts preimages up to 32 bytes (OP_SIZE 33 OP_LESSTHAN OP_VERIFY)")
+		}
 		return nil, errors.New("this contract requires an exact 32-byte preimage (OP_SIZE 32 OP_EQUALVERIFY), " +
 			"but Zenon's HTLC contract enforces keyMaxSize only as an upper bound and accepts shorter preimages. " +
 			"An initiator could unlock your Zenon HTLC with a shorter secret that this Bitcoin contract rejects, " +
-			"then refund the Bitcoin after the locktime. Ask the counterparty to rebuild with a contract that " +
+			"then refund the Bitcoin after the locktime. Start a new swap with a contract that " +
 			"accepts preimages up to 32 bytes (OP_SIZE 33 OP_LESSTHAN OP_VERIFY)")
 	}
 	params, err := sw.Params()
@@ -1660,6 +1666,7 @@ func (m *Manager) FindZenonHtlc(ctx context.Context, id string) (*Swap, *znn.Htl
 
 	want := m.zenonExpectations(ctx, sw)
 	var rejected []string
+	var firstLiveID string
 	for _, c := range candidates {
 		info, gerr := client.GetHtlcByID(ctx, c.ID)
 		if gerr != nil {
@@ -1668,6 +1675,9 @@ func (m *Manager) FindZenonHtlc(ctx context.Context, id string) (*Swap, *znn.Htl
 			// user tell "already settled" from "wrong hash".
 			rejected = append(rejected, fmt.Sprintf("%s is no longer in the contract", c.ID))
 			continue
+		}
+		if firstLiveID == "" {
+			firstLiveID = c.ID
 		}
 		w := want
 		w.ExpectID = c.ID
@@ -1679,6 +1689,21 @@ func (m *Manager) FindZenonHtlc(ctx context.Context, id string) (*Swap, *znn.Htl
 		// here is deliberate: that is the one place that writes what an entry
 		// says onto the swap, and having two would be two chances to disagree.
 		return m.VerifyZenon(ctx, id, c.ID)
+	}
+
+	// If this side creates the Zenon HTLC and a live entry for this swap's
+	// hash already exists on-chain from our address, record it as unverified
+	// via VerifyZenon even though it failed checks: leaving HtlcID empty would
+	// let planCreate lock a second ZNN HTLC under the same hashlock, and
+	// recording it also keeps reclaim available after expiry.
+	if sw.ZenonHtlcIsOurs() && sw.Zenon.HtlcID == "" && firstLiveID != "" {
+		got, info, verr := m.VerifyZenon(ctx, id, firstLiveID)
+		if len(candidates) == 1 && got != nil {
+			return got, info, verr
+		}
+		return got, info, fmt.Errorf("found %d HTLC%s locked to this swap's hash from %s, and none of "+
+			"them matches the agreed terms -- %s",
+			len(candidates), plural(len(candidates)), creator, strings.Join(rejected, "; "))
 	}
 
 	return nil, nil, fmt.Errorf("found %d HTLC%s locked to this swap's hash from %s, and none of "+

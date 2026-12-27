@@ -430,7 +430,7 @@ func (s *Swap) FundingCommitBlocker() string {
 	}
 	if len(s.Contract) > 0 {
 		if details, err := ParseContract(s.Contract); err == nil && details.ExactSecretSize {
-			return "the Bitcoin contract requires an exact 32-byte preimage while Zenon accepts shorter ones; rebuild with a bounded <=32-byte contract before locking ZNN"
+			return "the Bitcoin contract requires an exact 32-byte preimage while Zenon accepts shorter ones; start a new swap with a bounded <=32-byte contract instead of locking ZNN here"
 		}
 	}
 	f := s.Funding
