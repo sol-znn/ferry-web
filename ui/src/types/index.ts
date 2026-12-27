@@ -171,6 +171,10 @@ export interface Swap {
   funding?: FundingOutput
   refundTx?: SpendResult
   redeemTx?: SpendResult
+  spendTxid?: string
+  /** True while the broadcast/observed Bitcoin spend is still unconfirmed in
+   *  the mempool (not terminal: Refresh keeps polling and the fee can be bumped). */
+  spendPending?: boolean
   fundingBroadcast?: FundingBroadcast
 
   zenon: ZenonLeg

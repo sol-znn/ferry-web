@@ -17,8 +17,9 @@ export function stage(sw: Swap): number {
   // on its own, so "gone from the page" stopped being a usable stand-in for
   // "done". The distinction is the participant who funded the Bitcoin leg and
   // has yet to collect their ZNN: still claiming, not finished.
-  if (sw.state === 'redeemed') return sw.settled ? 4 : 3
-  if (sw.state === 'refunded' || (sw.state === 'expired' && sw.archived)) return 4
+  if (sw.state === 'redeemed') return sw.spendPending ? 3 : sw.settled ? 4 : 3
+  if (sw.state === 'refunded') return sw.spendPending ? 3 : 4
+  if (sw.state === 'expired' && sw.archived) return 4
   if (!sw.funding) return 1
   // Held for a short funding: the contract has money in it, but not the
   // agreed amount, and the redeem is withheld until a single output covers it.
@@ -45,13 +46,29 @@ export function nextStep(sw: Swap): string {
       : 'Send them your pubkey hash, then wait for their contract'
   }
   if (sw.state === 'redeemed') {
+    if (sw.spendPending) {
+      if (sw.leg === 'receive') {
+        return 'Redeem broadcast (unconfirmed) — waiting for confirmation, or bump fee'
+      }
+      if (sw.role === 'participant' && !sw.zenon?.unlockHash) {
+        return 'Claim your ZNN on Zenon (Bitcoin redeem unconfirmed)'
+      }
+      return 'Redeem seen in mempool — waiting for confirmation'
+    }
     // The claim this is about is the Zenon one, and it may already be done: a
     // contract redeemed by the counterparty leaves this user collecting ZNN,
     // and once they have collected it there is nothing here but the filing.
     if (!sw.settled) return 'Claim your ZNN on Zenon, then archive'
     return sw.archived ? 'Settled' : 'Settled — archive it'
   }
-  if (sw.state === 'refunded') return sw.archived ? 'Refunded' : 'Refunded — archive it'
+  if (sw.state === 'refunded') {
+    if (sw.spendPending) {
+      return sw.leg === 'send'
+        ? 'Refund broadcast (unconfirmed) — waiting for confirmation, or bump fee'
+        : 'Refund seen in mempool — waiting for confirmation'
+    }
+    return sw.archived ? 'Refunded' : 'Refunded — archive it'
+  }
   if (!sw.funding) {
     return sw.leg === 'send' ? 'Fund the contract' : 'Waiting for them to fund it'
   }
@@ -86,7 +103,17 @@ export function waitingOnThem(sw: Swap): boolean {
   // Before a contract exists, only the funding side is genuinely waiting. The
   // receiving side is holding the value that unblocks it.
   if (!sw.contractAddr) return sw.leg === 'send'
-  if (sw.state === 'redeemed' || sw.state === 'refunded') return false
+  if (sw.state === 'redeemed' || sw.state === 'refunded') {
+    if (
+      sw.spendPending &&
+      sw.state === 'redeemed' &&
+      sw.leg === 'send' &&
+      sw.role !== 'participant'
+    ) {
+      return true
+    }
+    return false
+  }
   if (!sw.funding) return sw.leg === 'receive'
   // Kept in step with nextStep: a held short funding is theirs to put right.
   if (sw.redeemHeldForShortFunding) return true

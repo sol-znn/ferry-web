@@ -27,10 +27,14 @@ import (
 // it is to pin what happens when the answers are WRONG, which is the case a live
 // backend cannot be asked to produce.
 type stubBackend struct {
-	utxos    []chain.UTXO
-	outspend chain.Outspend
-	rawTx    map[string]string
-	feeRate  float64
+	utxos         []chain.UTXO
+	addrTxs       []chain.Tx
+	addrTxsErr    error
+	outspend      chain.Outspend
+	outspendByOut map[string]chain.Outspend
+	rawTx         map[string]string
+	feeRate       float64
+	feeRateErr    error
 	// txStatus answers TxStatus per txid. Absent means the transaction is known
 	// but unconfirmed, which is the state a freshly broadcast funding is in and
 	// the one the depth tracking has to handle without inventing a height.
@@ -47,6 +51,13 @@ func (s *stubBackend) AddressUTXOs(context.Context, string) ([]chain.UTXO, error
 	return s.utxos, nil
 }
 
+func (s *stubBackend) AddressTxs(context.Context, string) ([]chain.Tx, error) {
+	if s.addrTxsErr != nil {
+		return nil, s.addrTxsErr
+	}
+	return s.addrTxs, nil
+}
+
 func (s *stubBackend) TxStatus(_ context.Context, txid string) (chain.Status, error) {
 	return s.txStatus[txid], nil
 }
@@ -58,12 +69,22 @@ func (s *stubBackend) RawTx(_ context.Context, txid string) (string, error) {
 	return "", errors.New("no such transaction")
 }
 
-func (s *stubBackend) OutspendOf(context.Context, string, uint32) (*chain.Outspend, error) {
+func (s *stubBackend) OutspendOf(_ context.Context, txid string, vout uint32) (*chain.Outspend, error) {
+	if s.outspendByOut != nil {
+		if os, ok := s.outspendByOut[fmt.Sprintf("%s:%d", txid, vout)]; ok {
+			return &os, nil
+		}
+	}
 	os := s.outspend
 	return &os, nil
 }
 
-func (s *stubBackend) FeeRate(context.Context, int) (float64, error) { return s.feeRate, nil }
+func (s *stubBackend) FeeRate(context.Context, int) (float64, error) {
+	if s.feeRateErr != nil {
+		return 0, s.feeRateErr
+	}
+	return s.feeRate, nil
+}
 
 // BlockHashAt answers deterministically from the height, which is all the
 // chain-agreement checks need from a stub: two stubs at the same height agree,
@@ -2091,5 +2112,433 @@ func TestAnOutcomeChecksEachPartOfTheIdentity(t *testing.T) {
 		if stored.State == StateRedeemed {
 			t.Errorf("%s changed: the record was marked redeemed", name)
 		}
+	}
+}
+
+// X-c1ade0aea2: A funding output that the initiator redeems BEFORE the victim's
+// first Refresh is omitted from AddressUTXOs. Refresh must discover it via
+// AddressTxs (and via FundingBroadcast fallback when AddressTxs fails), adopt
+// the output, run OutspendOf + absorbSpend, and extract the secret.
+func TestRefreshDiscoversAlreadySpentFundingAndExtractsSecret(t *testing.T) {
+	params := &chaincfg.RegressionNetParams
+	refundKey, redeemKey := mustKey(t), mustKey(t)
+	secret, hash, _ := NewSecret()
+	lock := time.Now().Add(24 * time.Hour).Unix()
+	contract, _ := BuildContract(refundKey.PKH, redeemKey.PKH, lock, hash)
+	addr, _ := ContractAddress(contract, params)
+	pkScript, _ := contractPkScript(contract, params)
+	fundHex, fundTxID := fundingTxPaying(t, pkScript, 400_000)
+
+	funding := FundingOutput{
+		TxID: fundTxID, Vout: 0, Value: 400_000,
+		Confirmed: true, PkScriptHex: hex.EncodeToString(pkScript),
+	}
+	redeemSpend, err := BuildRedeem(contract, funding, redeemKey, secret, regtestDest, 5.0, params)
+	if err != nil {
+		t.Fatalf("BuildRedeem: %v", err)
+	}
+
+	// 1. Discovered via AddressTxs (AddressUTXOs is empty because already spent!).
+	b1 := &stubBackend{
+		feeRate: 2,
+		utxos:   nil, // already spent!
+		addrTxs: []chain.Tx{{
+			TxID:   fundTxID,
+			Status: chain.Status{Confirmed: true, BlockHeight: 99},
+			Vout:   []chain.Vout{{ScriptPubKey: hex.EncodeToString(pkScript), ScriptPubKeyAddress: addr.String(), Value: 400_000}},
+		}},
+		outspend: chain.Outspend{Spent: true, TxID: redeemSpend.TxID, Status: chain.Status{Confirmed: true, BlockHeight: 100}},
+		rawTx:    map[string]string{fundTxID: fundHex, redeemSpend.TxID: redeemSpend.RawHex},
+		txStatus: map[string]chain.Status{
+			fundTxID:         {Confirmed: true, BlockHeight: 99},
+			redeemSpend.TxID: {Confirmed: true, BlockHeight: 100},
+		},
+	}
+	m1 := newManager(t, b1)
+	sw1 := &Swap{
+		ID: "f801000000000001", Network: "regtest", Role: RoleParticipant, Leg: LegSend,
+		State: StateAwaitingFunding, Key: refundKey, CounterpartyPKH: redeemKey.PKH,
+		SecretHash: hash, AmountSats: 400_000, Contract: contract, ContractAddr: addr.String(),
+		DestAddr: regtestDest, LockTime: lock,
+	}
+	_ = m1.Store.Save(sw1)
+	got1, err := m1.Refresh(t.Context(), sw1.ID)
+	if err != nil {
+		t.Fatalf("Refresh via AddressTxs: %v", err)
+	}
+	if got1.State != StateRedeemed || !bytes.Equal(got1.Secret, secret) {
+		t.Fatalf("already-spent funding via AddressTxs missed secret: state=%q secret=%x", got1.State, got1.Secret)
+	}
+	if got1.SpendPending {
+		t.Fatal("confirmed spend left SpendPending=true")
+	}
+
+	// 2. Discovered via FundingBroadcast fallback when AddressTxs fails.
+	b2 := &stubBackend{
+		feeRate:    2,
+		utxos:      nil,
+		addrTxsErr: errors.New("address txs unavailable"),
+		outspend:   chain.Outspend{Spent: true, TxID: redeemSpend.TxID, Status: chain.Status{Confirmed: false}},
+		rawTx:      map[string]string{fundTxID: fundHex, redeemSpend.TxID: redeemSpend.RawHex},
+	}
+	m2 := newManager(t, b2)
+	sw2 := &Swap{
+		ID: "f801000000000002", Network: "regtest", Role: RoleParticipant, Leg: LegSend,
+		State: StateAwaitingFunding, Key: refundKey, CounterpartyPKH: redeemKey.PKH,
+		SecretHash: hash, AmountSats: 400_000, Contract: contract, ContractAddr: addr.String(),
+		DestAddr: regtestDest, LockTime: lock,
+		FundingBroadcast: &FundingBroadcast{TxID: fundTxID, At: time.Now().UTC()},
+	}
+	_ = m2.Store.Save(sw2)
+	got2, err := m2.Refresh(t.Context(), sw2.ID)
+	if err != nil {
+		t.Fatalf("Refresh via FundingBroadcast fallback: %v", err)
+	}
+	if got2.State != StateRedeemed || !bytes.Equal(got2.Secret, secret) || !got2.SpendPending {
+		t.Fatalf("FundingBroadcast fallback: state=%q secret=%x pending=%v",
+			got2.State, got2.Secret, got2.SpendPending)
+	}
+
+	// 3. Real Esplora client AddressTxs decoding and invalid-txid refusal.
+	var respBody string
+	esploraSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/address/"+addr.String()+"/txs" {
+			fmt.Fprint(w, respBody)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(esploraSrv.Close)
+	client := chain.New(esploraSrv.URL)
+	respBody = fmt.Sprintf(`[{"txid":%q,"status":{"confirmed":true,"block_height":99},"vout":[{"scriptpubkey":%q,"scriptpubkey_address":%q,"value":400000}]}]`,
+		fundTxID, hex.EncodeToString(pkScript), addr.String())
+	txs, err := client.AddressTxs(t.Context(), addr.String())
+	if err != nil || len(txs) != 1 || len(txs[0].Vout) != 1 || txs[0].Vout[0].Value != 400_000 {
+		t.Fatalf("Esplora AddressTxs valid = (%+v, %v)", txs, err)
+	}
+	respBody = `[{"txid":"not-a-txid","vout":[]}]`
+	if _, err := client.AddressTxs(t.Context(), addr.String()); err == nil {
+		t.Fatal("Esplora AddressTxs accepted malformed txid")
+	}
+}
+
+// F-2470b8388b, X-3ecdf73bfc, X-b90c8f6b4b, X-4bc34569f3:
+// Broadcast spends stay pending (not settled, key still protected, fee-bumpable,
+// and actively polled by Refresh) until confirmed. Covers:
+//   - Refund rebuilds at current fast 3-block fee rate when higher than pre-signed;
+//   - Unconfirmed Refund replaced by counterparty Redeem -> Refresh extracts secret
+//     and transitions to StateRedeemed;
+//   - Unconfirmed Redeem can be bumped via RBF (auto or explicit rate), reverts
+//     if dropped from mempool, flips to StateRefunded if counterparty refund mines,
+//     and settles only once confirmed.
+func TestSpendLifecycleConfirmationReplacementAndFeeBump(t *testing.T) {
+	params := &chaincfg.RegressionNetParams
+	refundKey, redeemKey := mustKey(t), mustKey(t)
+	secret, hash, _ := NewSecret()
+	lockPast := time.Now().Add(-2 * time.Hour).Unix()
+	contract, _ := BuildContract(refundKey.PKH, redeemKey.PKH, lockPast, hash)
+	addr, _ := ContractAddress(contract, params)
+	pkScript, _ := contractPkScript(contract, params)
+	fundHex, fundTxID := fundingTxPaying(t, pkScript, 400_000)
+
+	funding := &FundingOutput{
+		TxID: fundTxID, Vout: 0, Value: 400_000,
+		Confirmed: true, BlockHeight: 99, Confirmations: 2,
+		PkScriptHex: hex.EncodeToString(pkScript),
+	}
+	// Pre-signed refund signed at 2 sat/vB when funding arrived.
+	presignedRefund, err := BuildRefund(contract, *funding, refundKey, regtestDest, 2.0, params)
+	if err != nil {
+		t.Fatalf("BuildRefund presigned: %v", err)
+	}
+	// Counterparty's higher-fee redeem that replaces the unconfirmed refund.
+	peerRedeem, err := BuildRedeem(contract, *funding, redeemKey, secret, regtestDest, 40.0, params)
+	if err != nil {
+		t.Fatalf("BuildRedeem peer: %v", err)
+	}
+
+	// 1. Refund rebuilds at current 25 sat/vB instead of broadcasting stale 2 sat/vB presigned.
+	bRef := &stubBackend{
+		feeRate: 25,
+		rawTx:   map[string]string{fundTxID: fundHex, peerRedeem.TxID: peerRedeem.RawHex},
+		txStatus: map[string]chain.Status{
+			fundTxID: {Confirmed: true, BlockHeight: 99},
+		},
+	}
+	mRef := newManager(t, bRef)
+	swSend := &Swap{
+		ID: "f802000000000001", Network: "regtest", Role: RoleParticipant, Leg: LegSend,
+		State: StateExpired, Key: refundKey, CounterpartyPKH: redeemKey.PKH,
+		SecretHash: hash, AmountSats: 400_000, Contract: contract, ContractAddr: addr.String(),
+		DestAddr: regtestDest, LockTime: lockPast, Funding: funding, RefundTx: presignedRefund,
+	}
+	_ = mRef.Store.Save(swSend)
+	refunded, err := mRef.Refund(t.Context(), swSend.ID, "")
+	if err != nil {
+		t.Fatalf("Refund: %v", err)
+	}
+	if refunded.RefundTx.TxID == presignedRefund.TxID || refunded.RefundTx.Fee <= presignedRefund.Fee*5 {
+		t.Fatalf("Refund reused stale low-fee presigned tx: fee=%d (presigned=%d)", refunded.RefundTx.Fee, presignedRefund.Fee)
+	}
+	if !refunded.SpendPending || refunded.Settled() || refunded.DeletionRisk() == "" || !view(refunded).Refundable {
+		t.Fatalf("unconfirmed refund marked terminal: pending=%v settled=%v risk=%q refundable=%v",
+			refunded.SpendPending, refunded.Settled(), refunded.DeletionRisk(), view(refunded).Refundable)
+	}
+
+	// Bumping the unconfirmed refund refuses a lower rate and succeeds at a higher rate.
+	if _, err := mRef.RefundAt(t.Context(), swSend.ID, "", 10); err == nil {
+		t.Fatal("RefundAt accepted lower fee rate than previous unconfirmed refund")
+	}
+	bumpedRef, err := mRef.RefundAt(t.Context(), swSend.ID, "", 0) // auto bump >= prev+1
+	if err != nil || bumpedRef.RefundTx.Fee <= refunded.RefundTx.Fee {
+		t.Fatalf("auto RefundAt bump failed: got=%+v err=%v", bumpedRef, err)
+	}
+
+	// Counterparty replaces our unconfirmed refund with a higher-fee REDEEM:
+	// Refresh MUST still poll OutspendOf, extract the secret, and flip State to StateRedeemed!
+	bRef.outspend = chain.Outspend{Spent: true, TxID: peerRedeem.TxID, Status: chain.Status{Confirmed: true, BlockHeight: 100}}
+	bRef.txStatus[peerRedeem.TxID] = chain.Status{Confirmed: true, BlockHeight: 100}
+	afterReplace, err := mRef.Refresh(t.Context(), swSend.ID)
+	if err != nil {
+		t.Fatalf("Refresh after counterparty redeem replaced refund: %v", err)
+	}
+	if afterReplace.State != StateRedeemed || !bytes.Equal(afterReplace.Secret, secret) || afterReplace.SpendPending {
+		t.Fatalf("Refresh missed counterparty redeem replacing unconfirmed refund: state=%q secret=%x pending=%v",
+			afterReplace.State, afterReplace.Secret, afterReplace.SpendPending)
+	}
+
+	// 2. Initiator Redeem stays pending until confirmed, can bump fee, reverts on
+	// eviction, and settles once confirmed.
+	bRed := &stubBackend{
+		feeRate:  5,
+		rawTx:    map[string]string{fundTxID: fundHex},
+		txStatus: map[string]chain.Status{fundTxID: {Confirmed: true, BlockHeight: 99}},
+	}
+	mRed := newManager(t, bRed)
+	swRecv := &Swap{
+		ID: "f802000000000002", Network: "regtest", Role: RoleInitiator, Leg: LegReceive,
+		State: StateFunded, Key: redeemKey, CounterpartyPKH: refundKey.PKH,
+		Secret: secret, SecretHash: hash, AmountSats: 400_000, Contract: contract,
+		ContractAddr: addr.String(), DestAddr: regtestDest, LockTime: time.Now().Add(12 * time.Hour).Unix(),
+		Funding: funding,
+	}
+	_ = mRed.Store.Save(swRecv)
+	red1, err := mRed.Redeem(t.Context(), swRecv.ID, "")
+	if err != nil {
+		t.Fatalf("Redeem: %v", err)
+	}
+	if !red1.SpendPending || red1.Settled() || red1.DeletionRisk() == "" {
+		t.Fatalf("unconfirmed redeem marked terminal: pending=%v settled=%v risk=%q",
+			red1.SpendPending, red1.Settled(), red1.DeletionRisk())
+	}
+	if _, err := mRed.RedeemAt(t.Context(), swRecv.ID, "", 5); err == nil {
+		t.Fatal("RedeemAt accepted equal fee rate on bump")
+	}
+	red2, err := mRed.RedeemAt(t.Context(), swRecv.ID, "", 20)
+	if err != nil || red2.RedeemTx.Fee <= red1.RedeemTx.Fee {
+		t.Fatalf("explicit RedeemAt bump failed: got=%+v err=%v", red2, err)
+	}
+	// Eviction: OutspendOf says Spent=false -> returns to working state StateFunded!
+	bRed.outspend = chain.Outspend{Spent: false}
+	evicted, err := mRed.Refresh(t.Context(), swRecv.ID)
+	if err != nil {
+		t.Fatalf("Refresh on evicted redeem: %v", err)
+	}
+	if evicted.State != StateFunded || evicted.SpendPending || evicted.SpendTxID != "" {
+		t.Fatalf("evicted redeem stayed stuck: state=%q pending=%v spendTxid=%q",
+			evicted.State, evicted.SpendPending, evicted.SpendTxID)
+	}
+	// Re-broadcast and confirm -> SpendPending clears, Settled()=true, DeletionRisk()="".
+	red3, err := mRed.RedeemAt(t.Context(), swRecv.ID, "", 30)
+	if err != nil {
+		t.Fatalf("re-broadcast Redeem: %v", err)
+	}
+	bRed.outspend = chain.Outspend{Spent: true, TxID: red3.RedeemTx.TxID, Status: chain.Status{Confirmed: true, BlockHeight: 100}}
+	bRed.txStatus[red3.RedeemTx.TxID] = chain.Status{Confirmed: true, BlockHeight: 100}
+	confirmed, err := mRed.Refresh(t.Context(), swRecv.ID)
+	if err != nil {
+		t.Fatalf("Refresh confirmed redeem: %v", err)
+	}
+	if confirmed.SpendPending || !confirmed.Settled() || confirmed.DeletionRisk() != "" {
+		t.Fatalf("confirmed redeem did not settle: pending=%v settled=%v risk=%q",
+			confirmed.SpendPending, confirmed.Settled(), confirmed.DeletionRisk())
+	}
+	if _, err := mRed.Redeem(t.Context(), swRecv.ID, ""); err == nil {
+		t.Fatal("Redeem allowed broadcasting after spend already confirmed")
+	}
+}
+
+// F-60bcaec76f: Unconfirmed funding is never permanent. Refresh prefers
+// confirmed outputs and FundingBroadcast over larger unconfirmed decoys, and
+// rescans when an adopted unconfirmed output is replaced or dropped.
+func TestRefreshRescansReplacedUnconfirmedFundingAndPrefersConfirmedOrOwnBroadcast(t *testing.T) {
+	params := &chaincfg.RegressionNetParams
+	refundKey, redeemKey := mustKey(t), mustKey(t)
+	_, hash, _ := NewSecret()
+	lock := time.Now().Add(24 * time.Hour).Unix()
+	contract, _ := BuildContract(refundKey.PKH, redeemKey.PKH, lock, hash)
+	addr, _ := ContractAddress(contract, params)
+	pkScript, _ := contractPkScript(contract, params)
+
+	realHex, realTxID := fundingTxPaying(t, pkScript, 400_000)
+	decoyHex, decoyTxID := fundingTxPaying(t, pkScript, 405_000)
+
+	// 1. Both unconfirmed, decoy is larger, but FundingBroadcast names realTxID ->
+	// pickFunding MUST choose realTxID!
+	b := &stubBackend{
+		feeRate: 2,
+		utxos: []chain.UTXO{
+			{TxID: decoyTxID, Vout: 0, Value: 405_000, Status: chain.Status{Confirmed: false}},
+			{TxID: realTxID, Vout: 0, Value: 400_000, Status: chain.Status{Confirmed: false}},
+		},
+		rawTx: map[string]string{realTxID: realHex, decoyTxID: decoyHex},
+	}
+	m := newManager(t, b)
+	swOwn := &Swap{
+		ID: "f803000000000001", Network: "regtest", Role: RoleParticipant, Leg: LegSend,
+		State: StateAwaitingFunding, Key: refundKey, CounterpartyPKH: redeemKey.PKH,
+		SecretHash: hash, AmountSats: 400_000, Contract: contract, ContractAddr: addr.String(),
+		DestAddr: regtestDest, LockTime: lock,
+		FundingBroadcast: &FundingBroadcast{TxID: realTxID, At: time.Now().UTC()},
+	}
+	_ = m.Store.Save(swOwn)
+	gotOwn, err := m.Refresh(t.Context(), swOwn.ID)
+	if err != nil {
+		t.Fatalf("Refresh swOwn: %v", err)
+	}
+	if gotOwn.Funding == nil || gotOwn.Funding.TxID != realTxID {
+		t.Fatalf("FundingBroadcast was displaced by larger unconfirmed decoy: %+v", gotOwn.Funding)
+	}
+
+	// 2. External payment (no FundingBroadcast): decoy arrives first (unconfirmed),
+	// then decoy is RBF-dropped and realTxID arrives -> Refresh clears dead decoy
+	// & its RefundTx and adopts realTxID!
+	bExt := &stubBackend{
+		feeRate: 2,
+		utxos:   []chain.UTXO{{TxID: decoyTxID, Vout: 0, Value: 405_000, Status: chain.Status{Confirmed: false}}},
+		rawTx:   map[string]string{realTxID: realHex, decoyTxID: decoyHex},
+	}
+	mExt := newManager(t, bExt)
+	swExt := &Swap{
+		ID: "f803000000000002", Network: "regtest", Role: RoleParticipant, Leg: LegSend,
+		State: StateAwaitingFunding, Key: refundKey, CounterpartyPKH: redeemKey.PKH,
+		SecretHash: hash, AmountSats: 400_000, Contract: contract, ContractAddr: addr.String(),
+		DestAddr: regtestDest, LockTime: lock,
+	}
+	_ = mExt.Store.Save(swExt)
+	got1, _ := mExt.Refresh(t.Context(), swExt.ID)
+	if got1.Funding == nil || got1.Funding.TxID != decoyTxID || got1.RefundTx == nil {
+		t.Fatalf("initial decoy adoption failed: funding=%+v refund=%+v", got1.Funding, got1.RefundTx)
+	}
+	oldRefundID := got1.RefundTx.TxID
+
+	// Decoy disappears from UTXOs (evicted) and realTxID appears confirmed -> must switch!
+	bExt.utxos = []chain.UTXO{{TxID: realTxID, Vout: 0, Value: 400_000, Status: chain.Status{Confirmed: true, BlockHeight: 100}}}
+	bExt.txStatus = map[string]chain.Status{realTxID: {Confirmed: true, BlockHeight: 100}}
+	got2, err := mExt.Refresh(t.Context(), swExt.ID)
+	if err != nil {
+		t.Fatalf("Refresh after decoy evicted: %v", err)
+	}
+	if got2.Funding == nil || got2.Funding.TxID != realTxID || !got2.Funding.Confirmed {
+		t.Fatalf("Refresh stayed pinned to dead decoy outpoint: %+v", got2.Funding)
+	}
+	if got2.RefundTx == nil || got2.RefundTx.TxID == oldRefundID {
+		t.Fatalf("Refresh did not re-sign refund for replacement funding: old=%q new=%+v", oldRefundID, got2.RefundTx)
+	}
+}
+
+// X-14bd818f28: An invented spending transaction from a hostile Esplora server
+// (either wrong txid or an invalid scriptSig referencing our funding outpoint)
+// must NOT mark a live swap as StateRefunded; a genuine signed refund passes
+// script execution and is accepted.
+func TestAbsorbSpendValidatesTxHashAndContractScript(t *testing.T) {
+	params := &chaincfg.RegressionNetParams
+	refundKey, redeemKey := mustKey(t), mustKey(t)
+	_, hash, _ := NewSecret()
+	lockPast := time.Now().Add(-2 * time.Hour).Unix()
+	contract, _ := BuildContract(refundKey.PKH, redeemKey.PKH, lockPast, hash)
+	addr, _ := ContractAddress(contract, params)
+	pkScript, _ := contractPkScript(contract, params)
+	fundHex, fundTxID := fundingTxPaying(t, pkScript, 400_000)
+
+	funding := &FundingOutput{
+		TxID: fundTxID, Vout: 0, Value: 400_000,
+		Confirmed: true, BlockHeight: 99, Confirmations: 2,
+		PkScriptHex: hex.EncodeToString(pkScript),
+	}
+
+	// Build a forged transaction that references our exact funding outpoint
+	// with garbage signatureScript (does NOT satisfy contractPkScript!).
+	fundHash, _ := chainhash.NewHashFromStr(fundTxID)
+	forged := wire.NewMsgTx(txVersion)
+	forged.LockTime = uint32(lockPast)
+	forged.AddTxIn(&wire.TxIn{
+		PreviousOutPoint: wire.OutPoint{Hash: *fundHash, Index: 0},
+		SignatureScript:  []byte{0x01, 0x02, 0x03},
+		Sequence:         0,
+	})
+	destScript, _ := addressScript(regtestDest, params)
+	forged.AddTxOut(wire.NewTxOut(399_000, destScript))
+	var forgedBuf bytes.Buffer
+	_ = forged.Serialize(&forgedBuf)
+	forgedHex := hex.EncodeToString(forgedBuf.Bytes())
+	forgedTxID := forged.TxHash().String()
+
+	// Also build a real signed refund to verify genuine refunds still pass!
+	realRefund, err := BuildRefund(contract, *funding, refundKey, regtestDest, 2.0, params)
+	if err != nil {
+		t.Fatalf("BuildRefund: %v", err)
+	}
+
+	b := &stubBackend{
+		feeRate: 2,
+		rawTx: map[string]string{
+			fundTxID:                 fundHex,
+			forgedTxID:               forgedHex,
+			strings.Repeat("ab", 32): realRefund.RawHex, // hash != named txid!
+			realRefund.TxID:          realRefund.RawHex,
+		},
+		txStatus: map[string]chain.Status{
+			fundTxID:        {Confirmed: true, BlockHeight: 99},
+			realRefund.TxID: {Confirmed: true, BlockHeight: 100},
+		},
+	}
+	m := newManager(t, b)
+	sw := &Swap{
+		ID: "f804000000000001", Network: "regtest", Role: RoleParticipant, Leg: LegReceive,
+		State: StateFunded, Key: redeemKey, CounterpartyPKH: refundKey.PKH,
+		SecretHash: hash, AmountSats: 400_000, Contract: contract, ContractAddr: addr.String(),
+		DestAddr: regtestDest, LockTime: lockPast, Funding: funding,
+	}
+	_ = m.Store.Save(sw)
+
+	// 1. Forged tx with matching txid and matching outpoint, but invalid script -> REFUSED!
+	b.outspend = chain.Outspend{Spent: true, TxID: forgedTxID, Status: chain.Status{Confirmed: true, BlockHeight: 100}}
+	got1, err := m.Refresh(t.Context(), sw.ID)
+	if err != nil {
+		t.Fatalf("Refresh forged: %v", err)
+	}
+	if got1.State == StateRefunded || got1.State == StateRedeemed {
+		t.Fatalf("invented invalid-script tx marked live swap %q!", got1.State)
+	}
+
+	// 2. Real refund tx served under a DIFFERENT txid -> REFUSED on hash mismatch!
+	b.outspend = chain.Outspend{Spent: true, TxID: strings.Repeat("ab", 32), Status: chain.Status{Confirmed: true, BlockHeight: 100}}
+	got2, err := m.Refresh(t.Context(), sw.ID)
+	if err != nil {
+		t.Fatalf("Refresh wrong-txid: %v", err)
+	}
+	if got2.State == StateRefunded || got2.State == StateRedeemed {
+		t.Fatalf("mismatched-txid tx marked live swap %q!", got2.State)
+	}
+
+	// 3. Genuine signed refund under its true txid -> ACCEPTED!
+	b.outspend = chain.Outspend{Spent: true, TxID: realRefund.TxID, Status: chain.Status{Confirmed: true, BlockHeight: 100}}
+	got3, err := m.Refresh(t.Context(), sw.ID)
+	if err != nil {
+		t.Fatalf("Refresh genuine refund: %v", err)
+	}
+	if got3.State != StateRefunded || got3.SpendPending {
+		t.Fatalf("genuine confirmed refund not accepted: state=%q pending=%v", got3.State, got3.SpendPending)
 	}
 }

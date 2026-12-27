@@ -6,11 +6,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"strings"
 	"time"
 
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/txscript"
 	"github.com/zenon/ferry-web/wasm/chain"
 	"github.com/zenon/ferry-web/wasm/znn"
 )
@@ -574,26 +576,51 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*Swap, error) {
 		return nil, err
 	}
 
-	// Look for the funding output. Keep looking while what we have does not cover
-	// the agreed amount and nothing has been spent yet, so a dust payment that
-	// arrived first cannot permanently stand in for the real funding.
+	// Look for the funding output. Keep looking while no output is adopted,
+	// while what we have is short of the agreed amount, OR while the currently
+	// adopted funding is still unconfirmed (so a replaced/evicted mempool
+	// output does not pin the swap to a dead outpoint, and a confirmed output
+	// or our own FundingBroadcast takes precedence over a decoy).
 	if fundingIsOpen(sw) {
+		broadcastTxID := ""
+		if sw.FundingBroadcast != nil {
+			broadcastTxID = sw.FundingBroadcast.TxID
+		}
 		utxos, err := backend.AddressUTXOs(ctx, sw.ContractAddr)
 		if err != nil {
 			return nil, fmt.Errorf("look up contract address: %w", err)
 		}
-		best := pickFunding(utxos, sw.AmountSats)
-		changed := best != nil && (sw.Funding == nil || best.Value > sw.Funding.Value)
+		// If we had adopted an UNCONFIRMED output and it is no longer listed in
+		// the address's UTXOs, check whether it was spent or mined before
+		// concluding it was replaced or evicted from the mempool.
+		if sw.Funding != nil && !sw.Funding.Confirmed && !outpointInUTXOs(sw.Funding, utxos) {
+			spend, serr := backend.OutspendOf(ctx, sw.Funding.TxID, sw.Funding.Vout)
+			st, sterr := backend.TxStatus(ctx, sw.Funding.TxID)
+			spentKnown := serr == nil && spend != nil && spend.Spent && spend.TxID != ""
+			confirmedKnown := sterr == nil && st.Confirmed
+			if !spentKnown && !confirmedKnown {
+				sw.log("previously seen unconfirmed funding %s:%d is no longer in the UTXO set "+
+					"(replaced or dropped from mempool); rescanning the contract address",
+					sw.Funding.TxID, sw.Funding.Vout)
+				sw.Funding = nil
+				sw.RefundTx = nil
+				sw.State = StateAwaitingFunding
+			}
+		}
+
+		best := pickFunding(utxos, sw.AmountSats, broadcastTxID)
+		changed := best != nil && (sw.Funding == nil ||
+			(!sameOutpoint(sw.Funding, best) && outpointBeats(best, sw.Funding, sw.AmountSats, broadcastTxID)))
 		if changed {
 			if sw.Funding == nil {
 				sw.State = StateFunded
 				sw.log("funding seen: %s:%d for %d sat (confirmed=%v)",
 					best.TxID, best.Vout, best.Value, best.Status.Confirmed)
 			} else {
-				sw.log("a larger output appeared at the contract address: switching funding from "+
-					"%s:%d (%d sat) to %s:%d (%d sat) and re-signing the refund",
-					sw.Funding.TxID, sw.Funding.Vout, sw.Funding.Value,
-					best.TxID, best.Vout, best.Value)
+				sw.log("switching funding from %s:%d (%d sat, confirmed=%v) to %s:%d (%d sat, confirmed=%v) "+
+					"and re-signing the refund",
+					sw.Funding.TxID, sw.Funding.Vout, sw.Funding.Value, sw.Funding.Confirmed,
+					best.TxID, best.Vout, best.Value, best.Status.Confirmed)
 				sw.RefundTx = nil // it spent the output we just stopped using
 			}
 			sw.Funding = &FundingOutput{
@@ -617,8 +644,8 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*Swap, error) {
 			}
 
 			// Only on a change: this block runs on every refresh while the
-			// contract is short, and repeating these lines would bury the
-			// event log in copies of themselves.
+			// contract is short or unconfirmed, and repeating these lines would
+			// bury the event log in copies of themselves.
 			if len(utxos) > 1 {
 				sw.log("NOTE: the contract address holds %d unspent outputs. Only the one above is "+
 					"spent by a redeem or refund; anything else must be recovered separately with "+
@@ -627,6 +654,22 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*Swap, error) {
 			if sw.Funding.Value < sw.AmountSats {
 				sw.log("WARNING: contract holds %d sat but %d sat was agreed; do not proceed until "+
 					"this is resolved", sw.Funding.Value, sw.AmountSats)
+			}
+		}
+
+		// If no unspent output was found at all, check the contract address's
+		// transaction history (and any recorded FundingBroadcast txid) for a
+		// funding output that was ALREADY spent between polls (for example, an
+		// initiator who redeemed the participant's payment immediately).
+		if sw.Funding == nil {
+			if spentFunding := m.findSpentFunding(ctx, sw, backend, params, broadcastTxID); spentFunding != nil {
+				sw.State = StateFunded
+				sw.Funding = spentFunding
+				sw.log("already-spent funding seen at contract address: %s:%d for %d sat (confirmed=%v)",
+					spentFunding.TxID, spentFunding.Vout, spentFunding.Value, spentFunding.Confirmed)
+				if err := bindFunding(ctx, backend, sw, params); err != nil && !errors.Is(err, errFundingMismatch) {
+					sw.log("could not read the funding transaction to record what it pays: %v", err)
+				}
 			}
 		}
 	}
@@ -649,6 +692,52 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*Swap, error) {
 		}
 	}
 
+	// Has the contract output been spent, confirmed, replaced, or dropped from
+	// the mempool? Keep polling until the spending transaction is confirmed on
+	// Bitcoin so an unconfirmed refund replaced by a counterparty redeem (or an
+	// unconfirmed redeem replaced by a refund / dropped during a fee spike) is
+	// always noticed.
+	if sw.Funding != nil && (sw.SpendPending || (sw.State != StateRedeemed && sw.State != StateRefunded)) {
+		spend, err := backend.OutspendOf(ctx, sw.Funding.TxID, sw.Funding.Vout)
+		if err == nil {
+			if spend.Spent && spend.TxID != "" {
+				if !strings.EqualFold(spend.TxID, sw.SpendTxID) ||
+					(sw.State != StateRedeemed && sw.State != StateRefunded) {
+					if err := m.absorbSpend(ctx, sw, spend.TxID, backend, spend.Status.Confirmed); err != nil {
+						sw.log("could not inspect spending transaction %s: %v", spend.TxID, err)
+					}
+				} else if sw.SpendPending {
+					confirmed := spend.Status.Confirmed
+					if !confirmed {
+						if st, serr := backend.TxStatus(ctx, sw.SpendTxID); serr == nil {
+							confirmed = st.Confirmed
+						}
+					}
+					if confirmed {
+						sw.SpendPending = false
+						sw.log("spending transaction %s is now confirmed on Bitcoin", sw.SpendTxID)
+					}
+				}
+			} else if sw.SpendPending {
+				dropped := sw.SpendTxID
+				sw.SpendPending = false
+				sw.SpendTxID = ""
+				if sw.LockTime > 0 && time.Now().Unix() >= sw.LockTime {
+					sw.State = StateExpired
+				} else {
+					sw.State = StateFunded
+				}
+				sw.log("previously broadcast spend %s is no longer in the mempool; the contract "+
+					"output is unspent again", dropped)
+			}
+		} else if sw.SpendPending && sw.SpendTxID != "" {
+			if st, serr := backend.TxStatus(ctx, sw.SpendTxID); serr == nil && st.Confirmed {
+				sw.SpendPending = false
+				sw.log("spending transaction %s is now confirmed on Bitcoin", sw.SpendTxID)
+			}
+		}
+	}
+
 	// A funded contract with nowhere to pay is the one shape where the pre-signed
 	// refund silently does not happen. Say it on the card rather than leaving the
 	// user with a recovery file that quietly has no transaction in it.
@@ -658,8 +747,9 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*Swap, error) {
 
 	// As soon as funding exists and this side holds the refund key, pre-sign
 	// the refund so the user can save it. Recovery must not depend on ferry
-	// still being around later.
-	if sw.Funding != nil && sw.RefundTx == nil && sw.Leg == LegSend && sw.DestAddr != "" {
+	// still being around later. Skip if the output has already been spent.
+	if sw.Funding != nil && sw.RefundTx == nil && sw.Leg == LegSend && sw.DestAddr != "" &&
+		sw.State != StateRedeemed && sw.State != StateRefunded {
 		// Not before the funding is bound to what it pays. A pre-signed refund
 		// is the one artefact that must be right with nobody watching, and a
 		// signature over a spend of an output that pays another script is a
@@ -678,16 +768,6 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*Swap, error) {
 				sw.RefundTx = refund
 				sw.log("refund transaction pre-signed (%s, %d sat fee); it becomes broadcastable at %s",
 					refund.TxID, refund.Fee, time.Unix(sw.LockTime, 0).UTC().Format(time.RFC3339))
-			}
-		}
-	}
-
-	// Has the contract output been spent?
-	if sw.Funding != nil && sw.State != StateRedeemed && sw.State != StateRefunded {
-		spend, err := backend.OutspendOf(ctx, sw.Funding.TxID, sw.Funding.Vout)
-		if err == nil && spend.Spent && spend.TxID != "" {
-			if err := m.absorbSpend(ctx, sw, spend.TxID, backend); err != nil {
-				sw.log("could not inspect spending transaction %s: %v", spend.TxID, err)
 			}
 		}
 	}
@@ -821,9 +901,11 @@ func (m *Manager) RecordFundingBroadcast(id, txid string) (*Swap, error) {
 	return sw, nil
 }
 
-// fundingIsOpen reports whether Refresh should still be looking for a better
-// funding output. The contract address is public, so anyone can add outputs to
-// it; settling for a stray dust payment would leave the real funding stranded.
+// fundingIsOpen reports whether Refresh should still scan the contract address
+// for funding. Keeps looking while no funding has been seen, while the adopted
+// output is short of the agreed amount, or while the adopted output is still
+// unconfirmed (so a replaced/evicted mempool payment or a confirmed replacement
+// is picked up instead of watching a dead outpoint).
 func fundingIsOpen(sw *Swap) bool {
 	if sw.State == StateRedeemed || sw.State == StateRefunded {
 		return false
@@ -831,15 +913,48 @@ func fundingIsOpen(sw *Swap) bool {
 	if sw.RedeemTx != nil {
 		return false
 	}
-	return sw.Funding == nil || sw.Funding.Value < sw.AmountSats
+	return sw.Funding == nil || sw.Funding.Value < sw.AmountSats || !sw.Funding.Confirmed
+}
+
+func sameOutpoint(f *FundingOutput, u *chain.UTXO) bool {
+	return f != nil && u != nil && f.Vout == u.Vout && strings.EqualFold(f.TxID, u.TxID)
+}
+
+func outpointInUTXOs(f *FundingOutput, utxos []chain.UTXO) bool {
+	for i := range utxos {
+		if sameOutpoint(f, &utxos[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// outpointBeats reports whether candidate u outranks existing funding cur:
+// covering agreed amount > confirmed > matches our FundingBroadcast > larger value.
+func outpointBeats(u *chain.UTXO, cur *FundingOutput, want int64, preferredTxID string) bool {
+	if covers, curCovers := u.Value >= want, cur.Value >= want; covers != curCovers {
+		return covers
+	}
+	if u.Status.Confirmed != cur.Confirmed {
+		return u.Status.Confirmed
+	}
+	if preferredTxID != "" {
+		uPref := strings.EqualFold(u.TxID, preferredTxID)
+		curPref := strings.EqualFold(cur.TxID, preferredTxID)
+		if uPref != curPref {
+			return uPref
+		}
+	}
+	return u.Value > cur.Value
 }
 
 // pickFunding chooses which output at the contract address is the funding.
 //
-// Taking whatever the backend listed first would let a single dust payment
-// become the funding: the swap would look funded, the pre-signed refund would
-// spend a few hundred satoshis, and the real payment would sit untouched.
-func pickFunding(utxos []chain.UTXO, want int64) *chain.UTXO {
+// Prefers: (1) an output covering the agreed amount, (2) a confirmed output,
+// (3) the transaction this browser itself broadcast (FundingBroadcast), and
+// (4) larger value. That prevents both dust payments and slightly-larger
+// unconfirmed replaceable decoys from displacing the real funding.
+func pickFunding(utxos []chain.UTXO, want int64, preferredTxID string) *chain.UTXO {
 	var best *chain.UTXO
 	for i := range utxos {
 		u := &utxos[i]
@@ -856,6 +971,22 @@ func pickFunding(utxos []chain.UTXO, want int64) *chain.UTXO {
 			}
 			continue
 		}
+		if u.Status.Confirmed != best.Status.Confirmed {
+			if u.Status.Confirmed {
+				best = u
+			}
+			continue
+		}
+		if preferredTxID != "" {
+			uPref := strings.EqualFold(u.TxID, preferredTxID)
+			bPref := strings.EqualFold(best.TxID, preferredTxID)
+			if uPref != bPref {
+				if uPref {
+					best = u
+				}
+				continue
+			}
+		}
 		if u.Value > best.Value {
 			best = u
 		}
@@ -863,10 +994,83 @@ func pickFunding(utxos []chain.UTXO, want int64) *chain.UTXO {
 	return best
 }
 
+// findSpentFunding discovers an output paying this swap's contract script even
+// after it has already been spent (and therefore omitted from AddressUTXOs).
+// Checks Esplora's /address/:addr/txs first and falls back to FundingBroadcast.
+func (m *Manager) findSpentFunding(ctx context.Context, sw *Swap, backend chain.Backend,
+	params *chaincfg.Params, broadcastTxID string) *FundingOutput {
+
+	wantPk, err := contractPkScript(sw.Contract, params)
+	if err != nil {
+		return nil
+	}
+	wantPkHex := hex.EncodeToString(wantPk)
+
+	var candidates []chain.UTXO
+	seenTx := make(map[string]bool)
+	if txs, err := backend.AddressTxs(ctx, sw.ContractAddr); err == nil {
+		for _, tx := range txs {
+			for i, out := range tx.Vout {
+				if out.Value <= 0 {
+					continue
+				}
+				if strings.EqualFold(out.ScriptPubKey, wantPkHex) ||
+					(out.ScriptPubKey == "" && out.ScriptPubKeyAddress == sw.ContractAddr) {
+					candidates = append(candidates, chain.UTXO{
+						TxID:   tx.TxID,
+						Vout:   uint32(i),
+						Value:  out.Value,
+						Status: tx.Status,
+					})
+					seenTx[strings.ToLower(tx.TxID)] = true
+				}
+			}
+		}
+	}
+	if broadcastTxID != "" && !seenTx[strings.ToLower(broadcastTxID)] {
+		if raw, err := backend.RawTx(ctx, broadcastTxID); err == nil {
+			if tx, derr := DecodeRawTx(raw); derr == nil && strings.EqualFold(tx.TxHash().String(), broadcastTxID) {
+				st, _ := backend.TxStatus(ctx, broadcastTxID)
+				for i, out := range tx.TxOut {
+					if out.Value > 0 && bytes.Equal(out.PkScript, wantPk) {
+						candidates = append(candidates, chain.UTXO{
+							TxID:   broadcastTxID,
+							Vout:   uint32(i),
+							Value:  out.Value,
+							Status: st,
+						})
+					}
+				}
+			}
+		}
+	}
+	best := pickFunding(candidates, sw.AmountSats, broadcastTxID)
+	if best == nil {
+		return nil
+	}
+	return &FundingOutput{
+		TxID:        best.TxID,
+		Vout:        best.Vout,
+		Value:       best.Value,
+		Confirmed:   best.Status.Confirmed,
+		BlockHeight: best.Status.BlockHeight,
+	}
+}
+
 // absorbSpend inspects the transaction that spent the contract output and
 // works out whether it was a redeem (in which case it carries the secret) or a
-// refund.
-func (m *Manager) absorbSpend(ctx context.Context, sw *Swap, txid string, backend chain.Backend) error {
+// refund. Before accepting the spend it verifies that:
+//  1. the decoded transaction's hash matches the named txid,
+//  2. an input spends our funding outpoint, and
+//  3. that input's script actually executes cleanly against this swap's
+//     contract output script under StandardVerifyFlags.
+//
+// Without script validation, a hostile Esplora server could invent an invalid
+// transaction referencing the funding outpoint and permanently mark a live
+// swap as refunded.
+func (m *Manager) absorbSpend(ctx context.Context, sw *Swap, txid string, backend chain.Backend,
+	confirmed bool) error {
+
 	rawHex, err := backend.RawTx(ctx, txid)
 	if err != nil {
 		return err
@@ -875,30 +1079,64 @@ func (m *Manager) absorbSpend(ctx context.Context, sw *Swap, txid string, backen
 	if err != nil {
 		return err
 	}
+	if !strings.EqualFold(tx.TxHash().String(), txid) {
+		return fmt.Errorf("the node served transaction %s when asked for %s; ignoring rather than "+
+			"acting on it", tx.TxHash().String(), txid)
+	}
 	// The backend named this transaction as the one that spent our output. Check
 	// that it actually does before letting it decide the swap's state: a wrong
 	// answer here files a live swap away as settled, which takes it off the
 	// active list and stops Refresh looking for the real spend.
-	spendsOurs := false
-	sigScripts := make([][]byte, 0, len(tx.TxIn))
-	for _, in := range tx.TxIn {
-		sigScripts = append(sigScripts, in.SignatureScript)
+	spendIdx := -1
+	for i, in := range tx.TxIn {
 		if in.PreviousOutPoint.Index == sw.Funding.Vout &&
-			in.PreviousOutPoint.Hash.String() == sw.Funding.TxID {
-			spendsOurs = true
+			strings.EqualFold(in.PreviousOutPoint.Hash.String(), sw.Funding.TxID) {
+			spendIdx = i
+			break
 		}
 	}
-	if !spendsOurs {
+	if spendIdx < 0 {
 		return fmt.Errorf("the node named %s as the spender of %s:%d, but that transaction does "+
 			"not spend it; ignoring rather than acting on it",
 			txid, sw.Funding.TxID, sw.Funding.Vout)
 	}
 
-	secret, err := ExtractSecret(sigScripts, sw.SecretHash)
+	params, err := sw.Params()
+	if err != nil {
+		return err
+	}
+	pkScript, err := contractPkScript(sw.Contract, params)
+	if err != nil {
+		return err
+	}
+	engine, err := txscript.NewEngine(pkScript, tx, spendIdx, txscript.StandardVerifyFlags,
+		nil, nil, sw.Funding.Value, nil)
+	if err != nil {
+		return fmt.Errorf("script engine for spending transaction %s: %w", txid, err)
+	}
+	if err := engine.Execute(); err != nil {
+		return fmt.Errorf("transaction %s does not satisfy this swap's contract script (%w); "+
+			"ignoring rather than acting on it", txid, err)
+	}
+
+	if !confirmed {
+		if st, serr := backend.TxStatus(ctx, txid); serr == nil {
+			confirmed = st.Confirmed
+		}
+	}
+	sw.SpendTxID = txid
+	sw.SpendPending = !confirmed
+
+	// Extract the secret only from the verified input that spent our contract.
+	secret, err := ExtractSecret([][]byte{tx.TxIn[spendIdx].SignatureScript}, sw.SecretHash)
 	if err != nil {
 		sw.State = StateRefunded
-		sw.log("contract output was spent by %s and no input reveals a preimage matching this "+
-			"swap's hash, so it was a refund", txid)
+		if confirmed {
+			sw.log("contract output was spent by confirmed refund %s (no preimage revealed)", txid)
+		} else {
+			sw.log("contract output was spent by unconfirmed refund %s (still in mempool; "+
+				"watching until confirmed)", txid)
+		}
 		return nil
 	}
 
@@ -908,7 +1146,11 @@ func (m *Manager) absorbSpend(ctx context.Context, sw *Swap, txid string, backen
 			txid, hex.EncodeToString(secret))
 	}
 	sw.State = StateRedeemed
-	sw.log("contract output was redeemed by %s", txid)
+	if confirmed {
+		sw.log("contract output was redeemed by confirmed transaction %s", txid)
+	} else {
+		sw.log("contract output was redeemed by unconfirmed transaction %s (watching until confirmed)", txid)
+	}
 	return nil
 }
 
@@ -1135,6 +1377,13 @@ const fundingMismatchNote = "the funding output pays a script that is NOT this s
 
 // Redeem claims a contract by revealing the secret, then broadcasts it.
 func (m *Manager) Redeem(ctx context.Context, id, destAddr string) (*Swap, error) {
+	return m.RedeemAt(ctx, id, destAddr, 0)
+}
+
+// RedeemAt claims a contract (or bumps an unconfirmed redeem via RBF) at an
+// optional explicit sat/vB fee rate. When explicitFeeRate <= 0, uses the live
+// 3-block estimate (or at least +1 sat/vB above a previous unconfirmed redeem).
+func (m *Manager) RedeemAt(ctx context.Context, id, destAddr string, explicitFeeRate float64) (*Swap, error) {
 	backend := m.Chain
 	sw, err := m.Store.Load(id)
 	if err != nil {
@@ -1145,6 +1394,9 @@ func (m *Manager) Redeem(ctx context.Context, id, destAddr string) (*Swap, error
 	}
 	if sw.Funding == nil {
 		return nil, errors.New("no funding output has been seen yet; refresh first")
+	}
+	if (sw.State == StateRedeemed || sw.State == StateRefunded) && !sw.SpendPending {
+		return nil, fmt.Errorf("this swap's Bitcoin output is already spent (%s)", sw.State)
 	}
 	if len(sw.Secret) == 0 {
 		return nil, errors.New("the secret is not known yet, so this contract cannot be redeemed")
@@ -1193,9 +1445,26 @@ func (m *Manager) Redeem(ctx context.Context, id, destAddr string) (*Swap, error
 	if err := bindFunding(ctx, backend, sw, params); err != nil {
 		return nil, fmt.Errorf("not redeeming: %w", err)
 	}
-	feeRate, err := backend.FeeRate(ctx, 3)
-	if err != nil {
-		feeRate = 2.0
+	feeRate := explicitFeeRate
+	if feeRate <= 0 {
+		var ferr error
+		feeRate, ferr = backend.FeeRate(ctx, 3)
+		if ferr != nil || feeRate <= 0 {
+			feeRate = 2.0
+		}
+	}
+	bumping := sw.State == StateRedeemed && sw.SpendPending && sw.RedeemTx != nil && sw.RedeemTx.VSize > 0
+	if bumping {
+		prevRate := float64(sw.RedeemTx.Fee) / float64(sw.RedeemTx.VSize)
+		minBump := math.Floor(prevRate) + 1
+		if explicitFeeRate > 0 && explicitFeeRate < minBump {
+			return nil, fmt.Errorf("replacement fee rate %.2f sat/vB must exceed the previous "+
+				"unconfirmed redeem's rate (%.2f sat/vB; use at least %.0f sat/vB)",
+				explicitFeeRate, prevRate, minBump)
+		}
+		if feeRate < minBump {
+			feeRate = minBump
+		}
 	}
 	spend, err := BuildRedeem(sw.Contract, *sw.Funding, sw.Key, sw.Secret, destAddr, feeRate, params)
 	if err != nil {
@@ -1205,10 +1474,14 @@ func (m *Manager) Redeem(ctx context.Context, id, destAddr string) (*Swap, error
 	if err != nil {
 		return nil, fmt.Errorf("broadcast redeem: %w", err)
 	}
-	// From here the chain has the transaction, whatever the store says.
+	// From here the chain has the transaction, whatever the store says. Keep
+	// SpendPending=true until Refresh observes a confirmation so a stuck redeem
+	// stays monitored, key-protected, and fee-bumpable.
 	return m.saveOutcome(sw, txid, func(s *Swap) {
 		s.RedeemTx = spend
 		s.State = StateRedeemed
+		s.SpendTxID = txid
+		s.SpendPending = true
 		// Record the address a keyless old backup was just given, so the swap
 		// names what it actually paid. payoutAddress has already refused
 		// anything that disagrees with an address the record held, so this
@@ -1216,13 +1489,27 @@ func (m *Manager) Redeem(ctx context.Context, id, destAddr string) (*Swap, error
 		if s.DestAddr == "" {
 			s.DestAddr = destAddr
 		}
-		s.log("redeemed to %s in %s (%d sat after a %d sat fee)", destAddr, txid, spend.Value, spend.Fee)
+		if bumping {
+			s.log("broadcast replacement redeem to %s in %s (%d sat after a %d sat fee at %.2f sat/vB; "+
+				"waiting for confirmation)", destAddr, txid, spend.Value, spend.Fee, feeRate)
+		} else {
+			s.log("redeemed to %s in %s (%d sat after a %d sat fee; waiting for confirmation)",
+				destAddr, txid, spend.Value, spend.Fee)
+		}
 	})
 }
 
 // Refund broadcasts the timelocked reclaim. It rebuilds the transaction at
-// current fee rates if one was not pre-signed.
+// current fast fee rates whenever the market exceeds the pre-signed refund's
+// fee rate (keeping the pre-signed refund for offline recovery), and lets the
+// user bump the fee until the refund confirms.
 func (m *Manager) Refund(ctx context.Context, id, destAddr string) (*Swap, error) {
+	return m.RefundAt(ctx, id, destAddr, 0)
+}
+
+// RefundAt broadcasts the timelocked reclaim (or bumps an unconfirmed refund
+// via RBF) at an optional explicit sat/vB fee rate.
+func (m *Manager) RefundAt(ctx context.Context, id, destAddr string, explicitFeeRate float64) (*Swap, error) {
 	backend := m.Chain
 	sw, err := m.Store.Load(id)
 	if err != nil {
@@ -1233,6 +1520,9 @@ func (m *Manager) Refund(ctx context.Context, id, destAddr string) (*Swap, error
 	}
 	if sw.Funding == nil {
 		return nil, errors.New("no funding output has been seen yet; refresh first")
+	}
+	if (sw.State == StateRedeemed || sw.State == StateRefunded) && !sw.SpendPending {
+		return nil, fmt.Errorf("this swap's Bitcoin output is already spent (%s)", sw.State)
 	}
 	if now := time.Now().Unix(); now < sw.LockTime {
 		return nil, fmt.Errorf("the timelock does not expire until %s (%s from now)",
@@ -1254,18 +1544,70 @@ func (m *Manager) Refund(ctx context.Context, id, destAddr string) (*Swap, error
 	if err := bindFunding(ctx, backend, sw, params); err != nil {
 		return nil, fmt.Errorf("not refunding: %w", err)
 	}
-	// The pre-signed refund, when there is one, was built to this same address
-	// the moment funding appeared — the only address it could have been built
-	// to, now that one cannot be swapped out from under it.
-	spend := sw.RefundTx
-	if spend == nil {
-		feeRate, err := backend.FeeRate(ctx, 6)
-		if err != nil {
-			feeRate = 2.0
+
+	// Compare the pre-signed refund's fee rate against a current fast (3-block)
+	// estimate so a refund signed at funding time does not sit unconfirmed past
+	// the counterparty's Zenon expiry. When bumping an already-broadcast
+	// unconfirmed refund, always increase the rate by at least +1 sat/vB.
+	var prevRate float64
+	if sw.RefundTx != nil && sw.RefundTx.VSize > 0 {
+		prevRate = float64(sw.RefundTx.Fee) / float64(sw.RefundTx.VSize)
+	}
+	bumping := sw.State == StateRefunded && sw.SpendPending && sw.RefundTx != nil && sw.RefundTx.VSize > 0
+
+	var (
+		spend   *SpendResult
+		feeRate float64
+	)
+	if bumping {
+		minBump := math.Floor(prevRate) + 1
+		if explicitFeeRate > 0 {
+			if explicitFeeRate < minBump {
+				return nil, fmt.Errorf("replacement fee rate %.2f sat/vB must exceed the previous "+
+					"unconfirmed refund's rate (%.2f sat/vB; use at least %.0f sat/vB)",
+					explicitFeeRate, prevRate, minBump)
+			}
+			feeRate = explicitFeeRate
+		} else {
+			liveRate, ferr := backend.FeeRate(ctx, 3)
+			if ferr != nil || liveRate < minBump {
+				feeRate = minBump
+			} else {
+				feeRate = liveRate
+			}
 		}
 		spend, err = BuildRefund(sw.Contract, *sw.Funding, sw.Key, destAddr, feeRate, params)
 		if err != nil {
 			return nil, err
+		}
+	} else if explicitFeeRate > 0 {
+		feeRate = explicitFeeRate
+		spend, err = BuildRefund(sw.Contract, *sw.Funding, sw.Key, destAddr, feeRate, params)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		liveRate, ferr := backend.FeeRate(ctx, 3)
+		switch {
+		case sw.RefundTx == nil:
+			if ferr != nil || liveRate <= 0 {
+				feeRate = 2.0
+			} else {
+				feeRate = liveRate
+			}
+			spend, err = BuildRefund(sw.Contract, *sw.Funding, sw.Key, destAddr, feeRate, params)
+			if err != nil {
+				return nil, err
+			}
+		case ferr == nil && liveRate > prevRate:
+			feeRate = liveRate
+			spend, err = BuildRefund(sw.Contract, *sw.Funding, sw.Key, destAddr, feeRate, params)
+			if err != nil {
+				return nil, err
+			}
+		default:
+			spend = sw.RefundTx
+			feeRate = prevRate
 		}
 	}
 
@@ -1282,10 +1624,18 @@ func (m *Manager) Refund(ctx context.Context, id, destAddr string) (*Swap, error
 	return m.saveOutcome(sw, txid, func(s *Swap) {
 		s.RefundTx = spend
 		s.State = StateRefunded
+		s.SpendTxID = txid
+		s.SpendPending = true
 		if s.DestAddr == "" && destAddr != "" {
 			s.DestAddr = destAddr
 		}
-		s.log("refunded in %s (%d sat after a %d sat fee)", txid, spend.Value, spend.Fee)
+		if bumping {
+			s.log("broadcast replacement refund in %s (%d sat after a %d sat fee at %.2f sat/vB; "+
+				"waiting for confirmation)", txid, spend.Value, spend.Fee, feeRate)
+		} else {
+			s.log("refunded in %s (%d sat after a %d sat fee at %.2f sat/vB; waiting for confirmation)",
+				txid, spend.Value, spend.Fee, feeRate)
+		}
 	})
 }
 

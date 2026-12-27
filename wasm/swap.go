@@ -95,6 +95,17 @@ type Swap struct {
 	RefundTx *SpendResult   `json:"refundTx,omitempty"`
 	RedeemTx *SpendResult   `json:"redeemTx,omitempty"`
 
+	// SpendTxID is the Bitcoin spending transaction (redeem or refund) most
+	// recently broadcast or observed for this contract output.
+	SpendTxID string `json:"spendTxid,omitempty"`
+	// SpendPending is true while SpendTxID has been broadcast or seen in a
+	// mempool but has not yet confirmed in a block. While true, StateRedeemed
+	// and StateRefunded are NOT final: Refresh keeps polling OutspendOf and
+	// TxStatus to detect confirmation, eviction, or replacement by a
+	// conflicting spend, Settled() returns false, DeletionRisk() still protects
+	// the ephemeral key, and the user can rebroadcast at a higher fee rate.
+	SpendPending bool `json:"spendPending,omitempty"`
+
 	// FundingBroadcast is a payment to the contract this browser has already
 	// sent but has not yet seen come back off the chain. It is what closes the
 	// window in which the card would otherwise still be offering to send one.
@@ -139,6 +150,12 @@ func (s *Swap) Active() bool {
 // that settled would put a receipt in front of somebody who still has ZNN to
 // collect, and stop the heartbeat that is watching for it.
 func (s *Swap) Settled() bool {
+	// An unconfirmed spend (redeem or refund still in the mempool) can be
+	// dropped or replaced by a conflicting spend from the counterparty, so the
+	// swap is not settled until that spend confirms on Bitcoin.
+	if s.SpendPending {
+		return false
+	}
 	switch s.State {
 	case StateRefunded:
 		return true
@@ -344,11 +361,20 @@ func (s *Swap) ZenonHtlcIsOurs() bool { return s.Leg == LegReceive }
 // this app never holds, so an unclaimed one is a reason to keep the secret --
 // which the recovery file carries -- not a reason this delete is unsafe.
 func (s *Swap) DeletionRisk() string {
-	if s.State == StateRedeemed || s.State == StateRefunded {
+	if (s.State == StateRedeemed || s.State == StateRefunded) && !s.SpendPending {
 		return ""
 	}
 	if s.ContractAddr == "" {
 		return ""
+	}
+	if s.SpendPending {
+		txNote := ""
+		if s.SpendTxID != "" {
+			txNote = fmt.Sprintf(" (%s)", s.SpendTxID)
+		}
+		return fmt.Sprintf("This swap's spend%s of contract %s is still unconfirmed in the "+
+			"mempool; deleting destroys the key needed to replace it at a higher fee.",
+			txNote, s.ContractAddr)
 	}
 	if s.Funding != nil {
 		return fmt.Sprintf("This swap's contract at %s holds %d sat that this browser has not "+

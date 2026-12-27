@@ -23,6 +23,12 @@ type Backend interface {
 	// app watches for the resulting output.
 	AddressUTXOs(ctx context.Context, addr string) ([]UTXO, error)
 
+	// AddressTxs returns transactions involving addr, including outputs that
+	// were already spent. Used as a fallback when no unspent output is found so
+	// a contract funded and redeemed between two polls is still discovered and
+	// its preimage extracted.
+	AddressTxs(ctx context.Context, addr string) ([]Tx, error)
+
 	// RawTx returns a serialized transaction as hex.
 	RawTx(ctx context.Context, txid string) (string, error)
 

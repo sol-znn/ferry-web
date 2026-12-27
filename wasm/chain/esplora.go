@@ -72,10 +72,18 @@ type Vin struct {
 	Sequence     uint32 `json:"sequence"`
 }
 
+// Vout is one output of a transaction as returned by Esplora.
+type Vout struct {
+	ScriptPubKey        string `json:"scriptpubkey"`
+	ScriptPubKeyAddress string `json:"scriptpubkey_address"`
+	Value               int64  `json:"value"`
+}
+
 // Tx is a decoded transaction as returned by Esplora.
 type Tx struct {
 	TxID   string `json:"txid"`
 	Vin    []Vin  `json:"vin"`
+	Vout   []Vout `json:"vout"`
 	Status Status `json:"status"`
 }
 
@@ -157,6 +165,22 @@ func (c *Client) AddressUTXOs(ctx context.Context, addr string) ([]UTXO, error) 
 		}
 	}
 	return utxos, nil
+}
+
+// AddressTxs returns transactions involving addr, including outputs that have
+// already been spent (Esplora /address/:addr/txs).
+func (c *Client) AddressTxs(ctx context.Context, addr string) ([]Tx, error) {
+	var txs []Tx
+	if err := c.getJSON(ctx, "/address/"+url.PathEscape(addr)+"/txs", &txs); err != nil {
+		return nil, err
+	}
+	for i := range txs {
+		if !ValidTxID(txs[i].TxID) {
+			return nil, fmt.Errorf("the node listed a transaction with %q as its txid, which is "+
+				"not a transaction id", txs[i].TxID)
+		}
+	}
+	return txs, nil
 }
 
 // TxStatus reports whether a transaction has been mined, and where.

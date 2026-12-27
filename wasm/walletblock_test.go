@@ -376,6 +376,9 @@ func (failingBackend) TipHeight(context.Context) (int64, error) {
 func (failingBackend) AddressUTXOs(context.Context, string) ([]chain.UTXO, error) {
 	return nil, errors.New("node down")
 }
+func (failingBackend) AddressTxs(context.Context, string) ([]chain.Tx, error) {
+	return nil, errors.New("node down")
+}
 func (failingBackend) TxStatus(context.Context, string) (chain.Status, error) {
 	return chain.Status{}, errors.New("node down")
 }
