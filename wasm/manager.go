@@ -357,10 +357,60 @@ func (m *Manager) Create(p CreateParams) (*Swap, error) {
 		sw.Role, sw.Leg, sw.AmountSats, time.Unix(sw.LockTime, 0).UTC().Format(time.RFC3339),
 		legOwner(sw.BitcoinLegIsInitiators()), legOwner(sw.ZenonLegIsInitiators()),
 		sw.Zenon.ExpirationSeconds)
-	if err := m.Store.Save(sw); err != nil {
+	if err := m.Store.SaveChecked(sw, func(others []*Swap) error {
+		if other := secretHashInUse(others, sw.SecretHash); other != nil {
+			return fmt.Errorf("another swap in this browser (%s) already uses secret hash %s; "+
+				"reusing a secret hash across swaps lets one single-use Zenon HTLC verify for "+
+				"multiple Bitcoin payments. Ask the counterparty for a fresh offer with a new secret",
+				other.ID, hex.EncodeToString(sw.SecretHash))
+		}
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	return sw, nil
+}
+
+// secretHashInUse returns the first swap in others that carries the same
+// secret hash (active or archived). Every swap must commit to a distinct hash
+// so a single Zenon HTLC cannot satisfy two swaps.
+func secretHashInUse(others []*Swap, hash []byte) *Swap {
+	if len(hash) == 0 {
+		return nil
+	}
+	for _, o := range others {
+		if o != nil && bytes.Equal(o.SecretHash, hash) {
+			return o
+		}
+	}
+	return nil
+}
+
+// htlcIDClaimedBy reports whether swap other already owns Zenon HTLC id.
+// A failed verification on an unrelated swap (wrong hashlock) does NOT claim
+// the id, so a hostile peer on another swap cannot DoS the real owner.
+func htlcIDClaimedBy(other *Swap, htlcID string) bool {
+	if other == nil || htlcID == "" {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(other.Zenon.HtlcID), strings.TrimSpace(htlcID)) {
+		return false
+	}
+	return other.Zenon.Verified ||
+		other.Zenon.VerifyPending ||
+		other.Zenon.UnlockHash != "" ||
+		other.Zenon.UnlockSeen ||
+		other.ZenonHtlcIsOurs()
+}
+
+// htlcIDInUse returns the first swap in others that already owns htlcID.
+func htlcIDInUse(others []*Swap, htlcID string) *Swap {
+	for _, o := range others {
+		if htlcIDClaimedBy(o, htlcID) {
+			return o
+		}
+	}
+	return nil
 }
 
 // SetCounterpartyPKH supplies the other side's pubkey hash and builds the
@@ -465,8 +515,10 @@ func (m *Manager) AuditContract(id, contractHex string) (*Swap, error) {
 		return nil, fmt.Errorf("contract commits to secret hash %s, this swap uses %s",
 			hex.EncodeToString(details.SecretHash), hex.EncodeToString(sw.SecretHash))
 	}
+	adoptedHash := false
 	if len(sw.SecretHash) == 0 {
 		sw.SecretHash = details.SecretHash
+		adoptedHash = true
 	}
 
 	// The two legs have to be ordered so the INITIATOR's expires last, and this
@@ -500,7 +552,16 @@ func (m *Manager) AuditContract(id, contractHex string) (*Swap, error) {
 			sw.Zenon.ExpirationSeconds, sw.Zenon.ExpirationHours)
 	}
 
-	if err := m.Store.Save(sw); err != nil {
+	if err := m.Store.SaveChecked(sw, func(others []*Swap) error {
+		if adoptedHash {
+			if other := secretHashInUse(others, sw.SecretHash); other != nil {
+				return fmt.Errorf("this contract commits to secret hash %s, which is already used "+
+					"by swap %s in this browser; a secret hash cannot be reused across swaps",
+					hex.EncodeToString(sw.SecretHash), other.ID)
+			}
+		}
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	return sw, nil
@@ -1480,6 +1541,18 @@ func (m *Manager) VerifyZenon(ctx context.Context, id, htlcID string) (*Swap, *z
 	if htlcID == "" {
 		return nil, nil, errors.New("a Zenon HTLC id is required")
 	}
+	// A Zenon HTLC is single-use (unlocked once, then deleted). Refuse an id
+	// already claimed by another swap before contacting the node or touching
+	// this record, and re-check atomically under the store lock on save.
+	if others, lerr := m.Store.List(); lerr == nil {
+		for _, o := range others {
+			if o.ID != sw.ID && htlcIDClaimedBy(o, htlcID) {
+				return nil, nil, fmt.Errorf("Zenon HTLC %s is already recorded on swap %s; a "+
+					"single HTLC can only be unlocked once and cannot back two swaps",
+					htlcID, o.ID)
+			}
+		}
+	}
 	info, err := client.GetHtlcByID(ctx, htlcID)
 	if err != nil {
 		// "data non existent" is two opposite pieces of news wearing one error.
@@ -1501,7 +1574,14 @@ func (m *Manager) VerifyZenon(ctx context.Context, id, htlcID string) (*Swap, *z
 					sw.log("Zenon HTLC %s is gone from the contract because it was unlocked; the "+
 						"preimage was read out of that transaction and checked against this "+
 						"swap's hash: %s", htlcID, hex.EncodeToString(secret))
-					if serr := m.Store.Save(sw); serr != nil {
+					if serr := m.Store.SaveChecked(sw, func(others []*Swap) error {
+						if other := htlcIDInUse(others, htlcID); other != nil {
+							return fmt.Errorf("Zenon HTLC %s is already recorded on swap %s; a "+
+								"single HTLC can only be unlocked once and cannot back two swaps",
+								htlcID, other.ID)
+						}
+						return nil
+					}); serr != nil {
 						return nil, nil, serr
 					}
 					return sw, nil, fmt.Errorf("%s The preimage has been recovered and saved to "+
@@ -1566,7 +1646,13 @@ func (m *Manager) VerifyZenon(ctx context.Context, id, htlcID string) (*Swap, *z
 				htlcID, legOwner(sw.ZenonLegIsInitiators()))
 		}
 	}
-	if err := m.Store.Save(sw); err != nil {
+	if err := m.Store.SaveChecked(sw, func(others []*Swap) error {
+		if other := htlcIDInUse(others, htlcID); other != nil {
+			return fmt.Errorf("Zenon HTLC %s is already recorded on swap %s; a single HTLC can "+
+				"only be unlocked once and cannot back two swaps", htlcID, other.ID)
+		}
+		return nil
+	}); err != nil {
 		return nil, nil, err
 	}
 	return sw, info, verr
@@ -1625,8 +1711,20 @@ func (m *Manager) FindZenonHtlc(ctx context.Context, id string) (*Swap, *znn.Htl
 	}
 
 	want := m.zenonExpectations(ctx, sw)
+	others, _ := m.Store.List()
 	var rejected []string
 	for _, c := range candidates {
+		claimed := false
+		for _, o := range others {
+			if o.ID != sw.ID && htlcIDClaimedBy(o, c.ID) {
+				rejected = append(rejected, fmt.Sprintf("%s is already recorded on swap %s", c.ID, o.ID))
+				claimed = true
+				break
+			}
+		}
+		if claimed {
+			continue
+		}
 		info, gerr := client.GetHtlcByID(ctx, c.ID)
 		if gerr != nil {
 			// Gone from the contract: unlocked, reclaimed, or never confirmed.

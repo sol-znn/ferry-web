@@ -1133,13 +1133,14 @@ func TestAuditFreezesTheContractOnceCommitted(t *testing.T) {
 		"a pre-signed refund":  func(s *Swap) { s.RefundTx = &SpendResult{TxID: "cd"} },
 		"a state past funding": func(s *Swap) { s.State = StateFunded },
 	} {
+		_, h, _ := NewSecret()
 		fresh, err := m.Create(CreateParams{Role: RoleParticipant, Leg: LegReceive, AmountSats: 400_000,
-			DestAddr: regtestDest, SecretHashHex: hex.EncodeToString(hash)})
+			DestAddr: regtestDest, SecretHashHex: hex.EncodeToString(h)})
 		if err != nil {
 			t.Fatalf("Create: %v", err)
 		}
-		c1, _ := BuildContract(mustKey(t).PKH, fresh.Key.PKH, lock, hash)
-		c2, _ := BuildContract(mustKey(t).PKH, fresh.Key.PKH, lock, hash)
+		c1, _ := BuildContract(mustKey(t).PKH, fresh.Key.PKH, lock, h)
+		c2, _ := BuildContract(mustKey(t).PKH, fresh.Key.PKH, lock, h)
 		if _, err := m.AuditContract(fresh.ID, hex.EncodeToString(c1)); err != nil {
 			t.Fatalf("%s: audit: %v", name, err)
 		}

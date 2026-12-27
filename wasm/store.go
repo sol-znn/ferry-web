@@ -98,7 +98,27 @@ func (s *Store) key(id string) (string, error) {
 func (s *Store) Save(sw *Swap) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.saveLocked(sw)
+}
 
+// SaveChecked runs check against every other valid swap in the store (active
+// and archived) and writes sw only if check returns nil -- all under the same
+// store lock as the version compare-and-set, so cross-swap uniqueness rules
+// (such as single-use secret hashes and Zenon HTLC ids) cannot race.
+func (s *Store) SaveChecked(sw *Swap, check func(others []*Swap) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if check != nil {
+		others := s.listLocked(sw.ID)
+		if err := check(others); err != nil {
+			return err
+		}
+	}
+	return s.saveLocked(sw)
+}
+
+func (s *Store) saveLocked(sw *Swap) error {
 	k, err := s.key(sw.ID)
 	if err != nil {
 		return err
@@ -166,6 +186,20 @@ func (s *Store) SaveIfAbsent(sw *Swap) (bool, error) {
 		}
 	}
 	next := *sw
+	// If an imported backup carries a verified Zenon HTLC id already claimed
+	// by another swap in this store, withdraw the duplicate verdict while still
+	// importing the swap and its recovery keys.
+	if next.Zenon.Verified && next.Zenon.HtlcID != "" {
+		if other := htlcIDInUse(s.listLocked(next.ID), next.Zenon.HtlcID); other != nil {
+			next.Zenon.Verified = false
+			next.Zenon.VerifyPending = false
+			next.Zenon.VerifyError = fmt.Sprintf("Zenon HTLC %s is already recorded on swap %s; "+
+				"a single HTLC can only be unlocked once and cannot back two swaps",
+				next.Zenon.HtlcID, other.ID)
+			next.log("withdrew duplicate verification for Zenon HTLC %s on import (already claimed by swap %s)",
+				next.Zenon.HtlcID, other.ID)
+		}
+	}
 	next.Version = sw.Version + 1
 	data, err := json.MarshalIndent(&next, "", "  ")
 	if err != nil {
@@ -256,20 +290,27 @@ func (s *Store) load(id string) (*Swap, error) {
 func (s *Store) List() ([]*Swap, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.listLocked(""), nil
+}
 
+func (s *Store) listLocked(excludeID string) []*Swap {
 	var swaps []*Swap
 	for _, k := range s.backing.Keys() {
 		if !strings.HasPrefix(k, StorageKeyPrefix()) {
 			continue
 		}
-		sw, err := s.load(strings.TrimPrefix(k, StorageKeyPrefix()))
+		id := strings.TrimPrefix(k, StorageKeyPrefix())
+		if excludeID != "" && id == excludeID {
+			continue
+		}
+		sw, err := s.load(id)
 		if err != nil {
 			continue // a corrupt record should not hide the healthy ones
 		}
 		swaps = append(swaps, sw)
 	}
 	sort.Slice(swaps, func(i, j int) bool { return swaps[i].CreatedAt.After(swaps[j].CreatedAt) })
-	return swaps, nil
+	return swaps
 }
 
 // Export returns every stored swap as one JSON document, for a backup the user
