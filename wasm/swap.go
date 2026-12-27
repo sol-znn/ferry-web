@@ -383,6 +383,22 @@ func (s *Swap) RedeemRevealsSecret() bool {
 	return s.Leg == LegReceive && s.Role == RoleInitiator
 }
 
+// UnlockRevealsSecret reports whether unlocking the counterparty's Zenon HTLC
+// would be the FIRST publication of the secret. That is the initiator on the
+// send leg: they generated the secret and locked Bitcoin, and unlocking the
+// participant's Zenon HTLC publishes the preimage so the participant can take
+// the Bitcoin.
+//
+// The participant on the send leg is the opposite case: they funded Bitcoin and
+// only hold the preimage because the initiator already revealed it (typically
+// by redeeming the Bitcoin contract). Their unlock exposes nothing new, so
+// holding it back on pre-commitment checks (2-hour MinRemaining, leg ordering,
+// amount/token, or stored verdict) would only block them from claiming ZNN
+// before the HTLC expires.
+func (s *Swap) UnlockRevealsSecret() bool {
+	return s.Leg == LegSend && s.Role == RoleInitiator
+}
+
 // FundingShort reports that the contract holds less than was agreed.
 func (s *Swap) FundingShort() bool {
 	return s.Funding != nil && s.Funding.Value < s.AmountSats

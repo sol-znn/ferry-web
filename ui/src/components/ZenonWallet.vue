@@ -100,6 +100,8 @@ watch(
     () => props.swap.id,
     () => props.swap.lockTime,
     () => props.swap.zenon?.htlcId,
+    () => props.swap.zenon?.verified,
+    () => props.swap.zenon?.expirationTime,
     // The Bitcoin funding this create answers moving -- reorganised out,
     // replaced, spent -- is the third way. The block is not wrong, but the
     // reason to sign it has gone.
@@ -232,7 +234,35 @@ async function sign() {
       }
     }
 
-    const sent = await walletSend(current.block)
+    let toSend = current
+    // For an unlock, re-run planUnlock right before walletSend so a stale
+    // prepared block (left on screen while reading, or behind "Try signing
+    // again") cannot publish the preimage against an HTLC that has since
+    // expired, fallen under the initiator's minimum remaining time, or been
+    // reclaimed.
+    if (props.action === 'unlock') {
+      try {
+        toSend = await api.walletBlock(props.swap.id, 'unlock', walletIdentity(), settings.value)
+        plan.value = toSend
+        planEpoch.value = walletEpoch.value
+      } catch (err) {
+        plan.value = null
+        const why = err instanceof Error ? err.message : String(err)
+        throw new Error(
+          `Not sent: ${why} The prepared unlock block has been discarded so the preimage is not ` +
+            `published against an invalid or expired HTLC.`,
+        )
+      }
+      if (walletEpoch.value !== planEpoch.value || walletAddress.value !== toSend.signer) {
+        plan.value = null
+        throw new Error(
+          `This block was built for ${toSend.signer} and the wallet now has ` +
+            `${walletAddress.value || 'no account'} selected. Nothing was sent — check it again.`,
+        )
+      }
+    }
+
+    const sent = await walletSend(toSend.block)
     // What comes back next is checked, not believed — twice over. The block as
     // published is diffed against the block as proposed, which is the only way
     // to catch a wallet that signed with an account other than the one it
@@ -244,7 +274,7 @@ async function sign() {
       sent.hash,
       walletAddress.value,
       settings.value,
-      {proposed: current.block, signed: sent.signed},
+      {proposed: toSend.block, signed: sent.signed},
     )
     plan.value = null
     emit('done', result.swap)
