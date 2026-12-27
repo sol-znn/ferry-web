@@ -314,11 +314,20 @@ func searchBlock(b *AccountBlock, secretHash []byte) []byte {
 	return nil
 }
 
-// scanForPreimage slides a 32-byte window over data looking for the preimage.
-// A byte at a time rather than in ABI-sized steps: the encoding pads to 32-byte
-// boundaries today, but a scan that assumes the alignment silently stops working
-// if that changes, and hashing a few hundred windows costs nothing.
+// scanForPreimage extracts the preimage from an htlc.Unlock payload.
+//
+// It first ABI-decodes Unlock(hash, bytes) at its exact dynamic byte length so
+// preimages shorter than 32 bytes -- which go-zenon accepts whenever
+// len(preimage) <= keyMaxSize -- are found just as reliably as 32-byte ones.
+// If the data is not canonically ABI-encoded, it falls back to a 32-byte
+// sliding window over the payload.
 func scanForPreimage(data, secretHash []byte) []byte {
+	if pre, ok := UnpackUnlockPreimage(data); ok && len(pre) > 0 && len(pre) <= HashLockSize {
+		sum := sha256.Sum256(pre)
+		if bytes.Equal(sum[:], secretHash) {
+			return pre
+		}
+	}
 	const size = HashLockSize
 	if len(data) < size {
 		return nil

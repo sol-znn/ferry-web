@@ -300,8 +300,11 @@ func (m *Manager) Create(p CreateParams) (*Swap, error) {
 			return nil, errors.New("participant needs the initiator's secret hash")
 		}
 		hash, err := hex.DecodeString(p.SecretHashHex)
-		if err != nil || len(hash) != 32 {
+		if err != nil {
 			return nil, errors.New("secretHashHex must be 32 bytes of hex")
+		}
+		if err := checkSecretHash(hash); err != nil {
+			return nil, err
 		}
 		sw.SecretHash = hash
 		sw.log("using initiator's secret hash %s", p.SecretHashHex)
@@ -456,6 +459,13 @@ func (m *Manager) AuditContract(id, contractHex string) (*Swap, error) {
 		}
 	}
 
+	if details.ExactSecretSize && sw.Role == RoleParticipant {
+		return nil, errors.New("this contract requires an exact 32-byte preimage (OP_SIZE 32 OP_EQUALVERIFY), " +
+			"but Zenon's HTLC contract enforces keyMaxSize only as an upper bound and accepts shorter preimages. " +
+			"An initiator could unlock your Zenon HTLC with a shorter secret that this Bitcoin contract rejects, " +
+			"then refund the Bitcoin after the locktime. Ask the counterparty to rebuild with a contract that " +
+			"accepts preimages up to 32 bytes (OP_SIZE 33 OP_LESSTHAN OP_VERIFY)")
+	}
 	if !bytes.Equal(details.PkhRedeem, sw.Key.PKH) {
 		return nil, fmt.Errorf("contract lets %s redeem, not this swap's key %s: "+
 			"you would not be able to claim these funds",
@@ -931,8 +941,14 @@ func (m *Manager) SetSecret(id, secretHex string) (*Swap, error) {
 	if err != nil {
 		return nil, fmt.Errorf("secret must be hex: %w", err)
 	}
-	if len(secret) != SecretSize {
-		return nil, fmt.Errorf("secret must be %d bytes, got %d", SecretSize, len(secret))
+	if len(secret) == 0 || len(secret) > SecretSize {
+		return nil, fmt.Errorf("secret must be 1..%d bytes, got %d", SecretSize, len(secret))
+	}
+	if len(sw.Contract) > 0 && sw.Leg == LegReceive {
+		if details, perr := ParseContract(sw.Contract); perr == nil && details.ExactSecretSize && len(secret) != SecretSize {
+			return nil, fmt.Errorf("this swap's legacy Bitcoin contract requires an exact %d-byte secret, got %d",
+				SecretSize, len(secret))
+		}
 	}
 	if !bytes.Equal(SHA256(secret), sw.SecretHash) {
 		return nil, fmt.Errorf("that preimage hashes to %s, but this swap commits to %s",

@@ -1586,7 +1586,7 @@ async function downloadRecovery() {
             spellcheck="false"
             autocapitalize="none"
             autocomplete="off"
-            placeholder="64 hex chars"
+            placeholder="up to 64 hex chars"
             class="font-mono"
           />
           <Button

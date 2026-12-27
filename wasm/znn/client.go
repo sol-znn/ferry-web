@@ -8,7 +8,9 @@ package znn
 // net/http is deliberately absent: see the note in chain/esplora.go and the
 // package comment on httpx.
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -462,6 +464,10 @@ func (c *Client) Verify(info *HtlcInfo, want VerifyParams) error {
 			problems = append(problems, fmt.Sprintf(
 				"hashlock is %s, expected %s", got, want.SecretHashHex))
 		}
+	}
+	emptyHash := sha256.Sum256(nil)
+	if rawHash, herr := info.HashLockBytes(); herr == nil && bytes.Equal(rawHash, emptyHash[:]) {
+		problems = append(problems, "hashlock is SHA-256 of the empty preimage")
 	}
 	if want.ExpectRecipient != "" && !strings.EqualFold(info.HashLocked, want.ExpectRecipient) {
 		problems = append(problems, fmt.Sprintf(

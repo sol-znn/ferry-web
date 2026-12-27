@@ -1,6 +1,8 @@
 package znn
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/big"
@@ -169,6 +171,39 @@ func PackUnlock(id, preimage []byte) ([]byte, error) {
 	out = append(out, packInt(big.NewInt(head))...)
 	out = append(out, packBytes(preimage)...)
 	return out, nil
+}
+
+// UnpackUnlockPreimage decodes the preimage argument from an ABI-encoded
+// htlc.Unlock(hash, bytes) call payload, supporting any non-empty preimage
+// length go-zenon accepts (1..255 bytes). Returns ok=false if data is not a
+// well-formed Unlock call.
+func UnpackUnlockPreimage(data []byte) ([]byte, bool) {
+	if len(data) < 4+2*wordSize || !bytes.Equal(data[:4], methodID(sigUnlock)) {
+		return nil, false
+	}
+	body := data[4:]
+	off, ok := unpackUintWord(body[wordSize : 2*wordSize])
+	if !ok || off > uint64(len(body)) || uint64(len(body))-off < wordSize {
+		return nil, false
+	}
+	tail := body[off:]
+	preLen, ok := unpackUintWord(tail[:wordSize])
+	if !ok || preLen == 0 || preLen > 255 || preLen > uint64(len(tail)-wordSize) {
+		return nil, false
+	}
+	return bytes.Clone(tail[wordSize : wordSize+preLen]), true
+}
+
+func unpackUintWord(word []byte) (uint64, bool) {
+	if len(word) != wordSize {
+		return 0, false
+	}
+	for _, b := range word[:wordSize-8] {
+		if b != 0 {
+			return 0, false
+		}
+	}
+	return binary.BigEndian.Uint64(word[wordSize-8:]), true
 }
 
 // PackReclaim builds the data for htlc.Reclaim: after expiry, the contract pays

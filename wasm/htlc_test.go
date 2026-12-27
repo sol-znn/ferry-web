@@ -346,8 +346,8 @@ func TestParseRefusesNonCanonicalPushes(t *testing.T) {
 	assemble := func(size, hashP, redeemP, lockP, refundP pusher) []byte {
 		var b []byte
 		b = append(b, txscript.OP_IF, txscript.OP_SIZE)
-		b = append(b, size([]byte{SecretSize})...)
-		b = append(b, txscript.OP_EQUALVERIFY, txscript.OP_SHA256)
+		b = append(b, size([]byte{SecretSize + 1})...)
+		b = append(b, txscript.OP_LESSTHAN, txscript.OP_VERIFY, txscript.OP_SHA256)
 		b = append(b, hashP(hash)...)
 		b = append(b, txscript.OP_EQUALVERIFY, txscript.OP_DUP, txscript.OP_HASH160)
 		b = append(b, redeemP(redeem.PKH)...)
@@ -470,5 +470,146 @@ func TestARefusedContractLeavesTheSwapAlone(t *testing.T) {
 	got, _ = m.Store.Load(sw.ID)
 	if !bytes.Equal(got.Contract, good) {
 		t.Errorf("a refused contract displaced the accepted one: %x", got.Contract)
+	}
+}
+
+// go-zenon's HTLC Unlock checks only len(preimage) <= keyMaxSize with no minimum
+// length. BuildContract therefore enforces OP_SIZE < 33 so every non-empty
+// preimage that can unlock Zenon (1..32 bytes) can also redeem Bitcoin, while
+// rejecting empty and >32-byte preimages.
+func TestBoundedContractAcceptsShortPreimages(t *testing.T) {
+	params := &chaincfg.RegressionNetParams
+	refundKey, redeemKey := mustKey(t), mustKey(t)
+	funding := FundingOutput{
+		TxID:  "5ae77294d1bd1dea7fce8b235ae89b80585424aeaa907f181282db9ed9b9fd0a",
+		Vout:  0,
+		Value: 100_000,
+	}
+	locktime := time.Now().Add(24 * time.Hour).Unix()
+
+	for _, n := range []int{1, 7, 16, 31, 32} {
+		secret := bytes.Repeat([]byte{byte(0x40 + n)}, n)
+		hash := SHA256(secret)
+		contract, err := BuildContract(refundKey.PKH, redeemKey.PKH, locktime, hash)
+		if err != nil {
+			t.Fatalf("len=%d BuildContract: %v", n, err)
+		}
+		details, err := ParseContract(contract)
+		if err != nil {
+			t.Fatalf("len=%d ParseContract: %v", n, err)
+		}
+		if details.ExactSecretSize {
+			t.Fatalf("len=%d ParseContract marked bounded contract as ExactSecretSize", n)
+		}
+		// BuildRedeem executes the Bitcoin script engine under StandardVerifyFlags.
+		spend, err := BuildRedeem(contract, funding, redeemKey, secret, regtestDest, 2.0, params)
+		if err != nil {
+			t.Fatalf("len=%d BuildRedeem: %v", n, err)
+		}
+		tx, err := DecodeRawTx(spend.RawHex)
+		if err != nil {
+			t.Fatalf("len=%d DecodeRawTx: %v", n, err)
+		}
+		got, err := ExtractSecret([][]byte{tx.TxIn[0].SignatureScript}, hash)
+		if err != nil || !bytes.Equal(got, secret) {
+			t.Fatalf("len=%d ExtractSecret got %x (%v), want %x", n, got, err, secret)
+		}
+	}
+
+	// A 33-byte secret must be rejected even if its hash matches.
+	tooLong := bytes.Repeat([]byte{0x99}, 33)
+	longHash := SHA256(tooLong)
+	contract, err := BuildContract(refundKey.PKH, redeemKey.PKH, locktime, longHash)
+	if err != nil {
+		t.Fatalf("BuildContract: %v", err)
+	}
+	if _, err := BuildRedeem(contract, funding, redeemKey, tooLong, regtestDest, 2.0, params); err == nil {
+		t.Fatal("BuildRedeem accepted a 33-byte preimage")
+	}
+
+	// SHA-256("") must be refused everywhere because an empty preimage is public.
+	emptyHash := SHA256(nil)
+	if _, err := BuildContract(refundKey.PKH, redeemKey.PKH, locktime, emptyHash); err == nil {
+		t.Fatal("BuildContract accepted SHA-256 of the empty preimage")
+	}
+	badScript := buildTemplate(t, SecretSize, emptyHash, redeemKey.PKH, locktime, refundKey.PKH)
+	if _, err := ParseContract(badScript); err == nil {
+		t.Fatal("ParseContract accepted SHA-256 of the empty preimage")
+	}
+}
+
+// A participant receiving BTC must refuse a legacy exact-32 Bitcoin contract
+// because the initiator chose the secret and could unlock the participant's
+// Zenon HTLC with a <32-byte preimage that Bitcoin rejects. Meanwhile an
+// initiator (who generated their own 32-byte secret) and offline recovery of
+// legacy contracts continue to work.
+func TestAuditRefusesLegacyExact32ForParticipant(t *testing.T) {
+	m := newManager(t, &stubBackend{feeRate: 2})
+	refund := mustKey(t)
+	shortSecret := bytes.Repeat([]byte{0x11}, 16)
+	shortHash := SHA256(shortSecret)
+	locktime := time.Now().Add(48 * time.Hour).Unix()
+
+	// Participant receiving BTC: must refuse legacy exact-32 contract.
+	part, err := m.Create(CreateParams{
+		Role: RoleParticipant, Leg: LegReceive, AmountSats: 400_000,
+		DestAddr: regtestDest, SecretHashHex: hex.EncodeToString(shortHash),
+	})
+	if err != nil {
+		t.Fatalf("Create participant: %v", err)
+	}
+	legacyForPart, err := buildLegacyExactContract(refund.PKH, part.Key.PKH, locktime, shortHash)
+	if err != nil {
+		t.Fatalf("buildLegacyExactContract: %v", err)
+	}
+	if _, err := m.AuditContract(part.ID, hex.EncodeToString(legacyForPart)); err == nil {
+		t.Fatal("AuditContract accepted a legacy exact-32 contract for a participant")
+	}
+
+	// Same participant must accept the new bounded contract, record the 16-byte
+	// preimage via SetSecret, and round-trip through Store export/import.
+	boundedForPart, err := BuildContract(refund.PKH, part.Key.PKH, locktime, shortHash)
+	if err != nil {
+		t.Fatalf("BuildContract: %v", err)
+	}
+	if _, err := m.AuditContract(part.ID, hex.EncodeToString(boundedForPart)); err != nil {
+		t.Fatalf("AuditContract rejected bounded contract: %v", err)
+	}
+	if _, err := m.SetSecret(part.ID, hex.EncodeToString(shortSecret)); err != nil {
+		t.Fatalf("SetSecret rejected 16-byte preimage: %v", err)
+	}
+	exported, err := m.Store.Export()
+	if err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+	otherStore := NewStore(NewMemStorage())
+	added, _, rejected, err := otherStore.Import(exported)
+	if err != nil || added != 1 || rejected != 0 {
+		t.Fatalf("Import of short-preimage swap failed: added=%d rejected=%d err=%v", added, rejected, err)
+	}
+
+	// Initiator receiving BTC (who chose their own 32-byte secret): canonical
+	// legacy exact-32 contract is still accepted.
+	initSw, err := m.Create(CreateParams{
+		Role: RoleInitiator, Leg: LegReceive, AmountSats: 400_000,
+		DestAddr: regtestDest,
+	})
+	if err != nil {
+		t.Fatalf("Create initiator: %v", err)
+	}
+	legacyForInit, err := buildLegacyExactContract(refund.PKH, initSw.Key.PKH, locktime, initSw.SecretHash)
+	if err != nil {
+		t.Fatalf("buildLegacyExactContract initiator: %v", err)
+	}
+	if _, err := m.AuditContract(initSw.ID, hex.EncodeToString(legacyForInit)); err != nil {
+		t.Fatalf("AuditContract rejected canonical legacy contract for initiator: %v", err)
+	}
+
+	// Participant Create must also reject SHA-256("").
+	if _, err := m.Create(CreateParams{
+		Role: RoleParticipant, Leg: LegReceive, AmountSats: 400_000,
+		DestAddr: regtestDest, SecretHashHex: hex.EncodeToString(SHA256(nil)),
+	}); err == nil {
+		t.Fatal("Create accepted SHA-256 of the empty preimage")
 	}
 }

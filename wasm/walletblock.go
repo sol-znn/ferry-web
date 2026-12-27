@@ -238,6 +238,24 @@ func planCreate(ctx context.Context, mgr *Manager, sw *Swap, from string, mom *z
 			"Zenon expiry is computed from its locktime, and locking ZNN against a contract you " +
 			"have not checked is the one move this app will not help you make")
 	}
+	if err := checkSecretHash(sw.SecretHash); err != nil {
+		return fmt.Errorf("not locking ZNN: %w", err)
+	}
+	// Defense-in-depth for a record audited by an older release before this
+	// rule: a participant must not lock ZNN against a legacy exact-32 Bitcoin
+	// contract because go-zenon's HTLC Unlock accepts shorter preimages.
+	if sw.ZenonCreateWaitsOnBtc() {
+		details, perr := ParseContract(sw.Contract)
+		if perr != nil {
+			return fmt.Errorf("this swap's Bitcoin contract cannot be parsed: %w", perr)
+		}
+		if details.ExactSecretSize {
+			return errors.New("this swap's Bitcoin contract requires an exact 32-byte preimage, " +
+				"while Zenon's HTLC accepts shorter preimages. Locking ZNN against it would let the " +
+				"initiator claim the ZNN with a short preimage that cannot redeem the Bitcoin. " +
+				"Start a new swap with a contract that accepts preimages up to 32 bytes")
+		}
+	}
 	// Where a funding is on the record, it has to be this contract's, as the
 	// chain says -- not merely seen in a listing. A record whose funding and
 	// contract disagree is the shape a replaced contract leaves behind, and

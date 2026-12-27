@@ -205,3 +205,34 @@ func TestFindPreimageWithNoAddressStillRefusesAStranger(t *testing.T) {
 		t.Fatalf("another swap's unlock was accepted as this one's preimage: %x", got)
 	}
 }
+
+// go-zenon's HTLC Unlock accepts any preimage with len <= keyMaxSize, so a
+// counterparty can unlock with fewer than 32 bytes. FindPreimage must decode
+// real ABI-encoded Unlock(hash, bytes) calls at their actual byte length.
+func TestFindPreimageRecoversShortUnlockPreimage(t *testing.T) {
+	id := make([]byte, HashSize)
+	id[0] = 0x42
+	for _, n := range []int{1, 16, 31, 32} {
+		secret := make([]byte, n)
+		for i := range secret {
+			secret[i] = byte(0x20 + i)
+		}
+		sum := sha256.Sum256(secret)
+		packed, err := PackUnlock(id, secret)
+		if err != nil {
+			t.Fatalf("len=%d PackUnlock: %v", n, err)
+		}
+		own := &AccountBlock{
+			Hash: "short-unlock", Address: payee, ToAddress: HtlcContractAddress,
+			BlockType: 2, Data: base64.StdEncoding.EncodeToString(packed),
+		}
+		c := htlcChain{caller: payee, paid: payee, payeeSends: []*AccountBlock{own}}.serve(t)
+		got, err := c.FindPreimage(t.Context(), payee, sum[:], 2, 10)
+		if err != nil {
+			t.Fatalf("len=%d FindPreimage: %v", n, err)
+		}
+		if string(got) != string(secret) {
+			t.Fatalf("len=%d got %x, want %x", n, got, secret)
+		}
+	}
+}

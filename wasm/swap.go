@@ -1,7 +1,6 @@
 package main
 
 import (
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -745,8 +744,8 @@ func DecodeOffer(s string) (*Offer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("offer has a malformed secret hash: %w", err)
 	}
-	if len(h) != sha256.Size {
-		return nil, fmt.Errorf("offer's secret hash is %d bytes, want %d", len(h), sha256.Size)
+	if err := checkSecretHash(h); err != nil {
+		return nil, fmt.Errorf("offer's %w", err)
 	}
 	pkh, err := hex.DecodeString(o.PKH)
 	if err != nil {
