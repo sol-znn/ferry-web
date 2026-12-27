@@ -249,6 +249,20 @@ func (s *Store) load(id string) (*Swap, error) {
 	// a page load, a backup import, the wallet gate -- rather than at each of
 	// them.
 	sw.withdrawStaleVerdict()
+	// A swap saved before SpendPending existed whose funding was still
+	// unconfirmed cannot have a confirmed spend yet; keep watching it until
+	// Refresh confirms the spend on chain.
+	if !sw.SpendPending && (sw.State == StateRedeemed || sw.State == StateRefunded) &&
+		sw.Funding != nil && !sw.Funding.Confirmed {
+		sw.SpendPending = true
+		if sw.SpendTxID == "" {
+			if sw.State == StateRedeemed && sw.RedeemTx != nil {
+				sw.SpendTxID = sw.RedeemTx.TxID
+			} else if sw.State == StateRefunded && sw.RefundTx != nil {
+				sw.SpendTxID = sw.RefundTx.TxID
+			}
+		}
+	}
 	return &sw, nil
 }
 

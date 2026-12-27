@@ -128,9 +128,15 @@ function claim(id: string, action: string): boolean {
   return true
 }
 
+/** Release a previously claimed step once the chain confirms the prior
+ *  broadcast was evicted and the step is genuinely actionable again. */
+function release(id: string, action: string) {
+  attempted.delete(`${id}:${action}`)
+}
+
 /** Swaps armed at all, so a page can say autopilot is running somewhere. */
 const anyArmed = computed(() => Object.values(armed.value).some(Boolean))
 
 export function useAutoMode() {
-  return {armed, halted, anyArmed, isOn, isArmed, reason, set, halt, claim}
+  return {armed, halted, anyArmed, isOn, isArmed, reason, set, halt, claim, release}
 }

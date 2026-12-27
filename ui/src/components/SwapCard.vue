@@ -131,11 +131,23 @@ const secretIn = ref('')
 const destIn = ref('')
 const bumpFeeRate = ref('')
 
+// Clear any typed replacement rate once the spend confirms or drops so a stale
+// number never lingers invisibly into a later action.
+watch(
+  () => props.swap.spendPending,
+  (pending) => {
+    if (!pending) bumpFeeRate.value = ''
+  },
+)
+
 function parsedBumpFee(): number | undefined {
   const raw = bumpFeeRate.value.trim()
   if (!raw) return undefined
   const n = Number(raw)
-  return Number.isFinite(n) && n > 0 ? n : undefined
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new Error('Fee rate must be a positive number of sat/vB (or leave blank for auto).')
+  }
+  return n
 }
 
 // A verification result describes one HTLC id at one moment; leaving it on the
@@ -345,6 +357,7 @@ const canRedeem = computed(
     Boolean(props.swap.secretHex) &&
     (props.swap.state !== 'redeemed' || Boolean(props.swap.spendPending)) &&
     !(props.swap.state === 'refunded' && !props.swap.spendPending) &&
+    !(props.swap.state === 'refunded' && props.swap.role === 'initiator') &&
     !props.swap.redeemHeldForShortFunding,
 )
 // Manual preimage paste fallback for both participant shapes:
@@ -816,7 +829,8 @@ async function autoStep() {
   if (
     canRedeem.value &&
     props.swap.state !== 'redeemed' &&
-    !props.swap.redeemTx &&
+    props.swap.state !== 'refunded' &&
+    !props.swap.spendPending &&
     destForSpend.value &&
     props.swap.funding?.confirmed
   ) {
@@ -827,6 +841,24 @@ async function autoStep() {
     if (error.value) autoMode.halt(props.swap.id, error.value)
   }
 }
+
+// If an unconfirmed redeem is evicted from the mempool and Refresh returns the
+// swap to funded/expired, release the one-shot redeem claim so Auto Mode can
+// rebroadcast once at current fee rates instead of stalling past the timelock.
+watch(
+  () => [props.swap.state, Boolean(props.swap.spendPending)] as const,
+  ([nextState, nextPending], prev) => {
+    if (
+      prev &&
+      prev[0] === 'redeemed' &&
+      prev[1] &&
+      !nextPending &&
+      (nextState === 'funded' || nextState === 'expired')
+    ) {
+      autoMode.release(props.swap.id, 'redeem')
+    }
+  },
+)
 
 // The swap arriving from a reload with a new field on it is what makes a step
 // possible, and nothing in this component is called at that moment — so the
@@ -1698,18 +1730,22 @@ async function downloadRecovery() {
       </Note>
 
       <!-- Unconfirmed spend warning: a redeem or refund sitting in the mempool
-           is still replaceable until mined. Keep the timelock countdown and an
-           RBF fee-bump control visible until confirmed. -->
+           is still replaceable until mined. Copy differs for the side that owns
+           the spend versus the side observing the counterparty's spend. -->
       <Note
         v-if="swap.spendPending"
         variant="warn"
         :summary="
           swap.state === 'redeemed'
-            ? 'Redeem broadcast — waiting for confirmation on Bitcoin'
-            : 'Refund broadcast — waiting for confirmation on Bitcoin'
+            ? swap.leg === 'receive'
+              ? 'Redeem broadcast — waiting for confirmation on Bitcoin'
+              : 'Counterparty redeem seen — waiting for confirmation on Bitcoin'
+            : swap.leg === 'send'
+              ? 'Refund broadcast — waiting for confirmation on Bitcoin'
+              : 'Counterparty refund seen — waiting for confirmation on Bitcoin'
         "
       >
-        <p v-if="swap.state === 'redeemed'">
+        <p v-if="swap.state === 'redeemed' && swap.leg === 'receive'">
           Transaction
           <span class="font-mono break-all">{{ swap.spendTxid || swap.redeemTx?.txid }}</span>
           is still unconfirmed in the mempool (contract timelock:
@@ -1718,12 +1754,31 @@ async function downloadRecovery() {
           >). If fees rise before the timelock, the counterparty can broadcast a higher-fee refund —
           bump the fee below so it confirms first.
         </p>
-        <p v-else>
+        <p v-else-if="swap.state === 'redeemed'">
+          The counterparty's redeem transaction
+          <span class="font-mono break-all">{{ swap.spendTxid }}</span>
+          is still unconfirmed in the mempool. The preimage has already been extracted; Ferry keeps
+          watching until the spend confirms on Bitcoin.
+        </p>
+        <p v-else-if="swap.leg === 'send'">
           Refund transaction
           <span class="font-mono break-all">{{ swap.spendTxid || swap.refundTx?.txid }}</span> is
           still unconfirmed in the mempool. Until it confirms, the counterparty could still replace
           it with a higher-fee redeem (revealing the preimage) — Ferry keeps watching automatically,
           and you can bump the refund fee below.
+        </p>
+        <p v-else-if="swap.role === 'initiator'">
+          The counterparty's refund transaction
+          <span class="font-mono break-all">{{ swap.spendTxid }}</span> is unconfirmed in the
+          mempool. Do not broadcast a redeem now: revealing your secret into a losing refund race
+          exposes your Zenon HTLC as well. Let their refund confirm and reclaim your Zenon HTLC
+          after expiry.
+        </p>
+        <p v-else>
+          The counterparty's refund transaction
+          <span class="font-mono break-all">{{ swap.spendTxid }}</span> is still unconfirmed in the
+          mempool. Because the preimage is already public on Zenon, you can still attempt a
+          higher-fee redeem below before their refund confirms.
         </p>
       </Note>
 

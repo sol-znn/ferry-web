@@ -24,6 +24,7 @@ package chain
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -32,6 +33,28 @@ import (
 
 	"github.com/zenon/ferry-web/wasm/httpx"
 )
+
+// HTTPError is returned when the Esplora server responds with a non-2xx HTTP
+// status so callers can distinguish a real 404 (transaction evicted/absent)
+// from transient failures such as 429 or 503.
+type HTTPError struct {
+	Path       string
+	Status     int
+	StatusText string
+	Body       string
+}
+
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("GET %s: %d %s: %s", e.Path, e.Status, e.StatusText, e.Body)
+}
+
+// IsNotFound reports whether err is an HTTP 404 response from the Esplora
+// backend (meaning the node confirmed the resource does not exist, rather than
+// failing due to rate limiting, downtime, or a transport error).
+func IsNotFound(err error) bool {
+	var he *HTTPError
+	return errors.As(err, &he) && he.Status == 404
+}
 
 // Client is an Esplora REST client.
 type Client struct {
@@ -107,7 +130,12 @@ func (c *Client) get(ctx context.Context, path string) ([]byte, error) {
 		return nil, fmt.Errorf("GET %s: %w", path, err)
 	}
 	if !resp.OK() {
-		return nil, fmt.Errorf("GET %s: %d %s: %s", path, resp.Status, resp.StatusText, resp.Text())
+		return nil, &HTTPError{
+			Path:       path,
+			Status:     resp.Status,
+			StatusText: resp.StatusText,
+			Body:       resp.Text(),
+		}
 	}
 	return resp.Body, nil
 }
