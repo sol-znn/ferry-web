@@ -556,9 +556,19 @@ async function applyValue(what: string, fn: () => Promise<unknown>) {
   let retried = false
   for (;;) {
     try {
-      await fn()
+      const res = await fn()
       changed.value += 1
-      say('in', `Accepted ${what} — it matches this swap.`, true)
+      if (
+        res &&
+        typeof res === 'object' &&
+        'pending' in res &&
+        typeof res.pending === 'string' &&
+        res.pending
+      ) {
+        say('in', `Recorded ${what} — verification pending (${res.pending}).`)
+      } else {
+        say('in', `Accepted ${what} — it matches this swap.`, true)
+      }
       return
     } catch (e) {
       if (isStaleWrite(e) && !retried) {
@@ -650,8 +660,13 @@ async function receive(ev: NostrEvent, acceptEvent: AcceptEvent) {
       break
     case 'zenon':
       await applyValue(`their Zenon HTLC ${short(msg.htlcId)}`, async () => {
-        const r = await api.verifyZenon(swapId.value, msg.htlcId ?? '', settings.value)
-        if (r.error) throw new Error(r.error)
+        const r = await api.verifyZenon(swapId.value, msg.htlcId ?? '', settings.value, {
+          fromPeer: true,
+        })
+        if (r.error) {
+          if (r.swap?.zenon?.verifyPending) return {pending: r.error}
+          throw new Error(r.error)
+        }
         return r
       })
       break

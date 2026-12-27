@@ -65,8 +65,13 @@ export const api = {
   refund: (id: string, destAddr: string, settings: Settings) =>
     wasmCall<Swap>('refund', {id, destAddr, settings}),
 
-  verifyZenon: (id: string, htlcId: string, settings: Settings) =>
-    wasmCall<{swap: Swap; error?: string}>('zenon', {id, htlcId, settings}),
+  verifyZenon: (id: string, htlcId: string, settings: Settings, opts?: {fromPeer?: boolean}) =>
+    wasmCall<{swap: Swap; error?: string}>('zenon', {
+      id,
+      htlcId,
+      ...(opts?.fromPeer ? {fromPeer: true} : {}),
+      settings,
+    }),
 
   /**
    * Find this swap's Zenon HTLC without being told its id.
