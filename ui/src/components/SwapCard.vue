@@ -357,7 +357,11 @@ const canRedeem = computed(
     Boolean(props.swap.secretHex) &&
     (props.swap.state !== 'redeemed' || Boolean(props.swap.spendPending)) &&
     !(props.swap.state === 'refunded' && !props.swap.spendPending) &&
-    !(props.swap.state === 'refunded' && props.swap.role === 'initiator') &&
+    !(
+      props.swap.state === 'refunded' &&
+      props.swap.role === 'initiator' &&
+      !props.swap.secretPublished
+    ) &&
     !props.swap.redeemHeldForShortFunding,
 )
 // Manual preimage paste fallback for both participant shapes:
@@ -1767,7 +1771,7 @@ async function downloadRecovery() {
           it with a higher-fee redeem (revealing the preimage) — Ferry keeps watching automatically,
           and you can bump the refund fee below.
         </p>
-        <p v-else-if="swap.role === 'initiator'">
+        <p v-else-if="swap.role === 'initiator' && !swap.secretPublished">
           The counterparty's refund transaction
           <span class="font-mono break-all">{{ swap.spendTxid }}</span> is unconfirmed in the
           mempool. Do not broadcast a redeem now: revealing your secret into a losing refund race
@@ -1777,8 +1781,8 @@ async function downloadRecovery() {
         <p v-else>
           The counterparty's refund transaction
           <span class="font-mono break-all">{{ swap.spendTxid }}</span> is still unconfirmed in the
-          mempool. Because the preimage is already public on Zenon, you can still attempt a
-          higher-fee redeem below before their refund confirms.
+          mempool. Because the preimage is already public, you can still attempt a higher-fee redeem
+          below before their refund confirms.
         </p>
       </Note>
 
@@ -1786,7 +1790,7 @@ async function downloadRecovery() {
            ones that are always available. -->
       <div class="flex flex-wrap items-center gap-2">
         <Input
-          v-if="swap.spendPending && (canRedeem || canRefund)"
+          v-if="canRedeem || canRefund"
           v-model="bumpFeeRate"
           inputmode="decimal"
           placeholder="fee sat/vB (auto)"

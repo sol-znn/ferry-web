@@ -249,6 +249,11 @@ func (s *Store) load(id string) (*Swap, error) {
 	// a page load, a backup import, the wallet gate -- rather than at each of
 	// them.
 	sw.withdrawStaleVerdict()
+	// A swap that already holds a recorded RedeemTx has published its secret
+	// even if it was saved before SecretPublished existed.
+	if sw.RedeemTx != nil {
+		sw.SecretPublished = true
+	}
 	// A swap saved before SpendPending existed whose funding was still
 	// unconfirmed cannot have a confirmed spend yet; keep watching it until
 	// Refresh confirms the spend on chain.

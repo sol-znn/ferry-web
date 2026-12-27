@@ -3028,3 +3028,283 @@ func TestLegacyUnconfirmedFundingSpendLoadsAsPending(t *testing.T) {
 			loaded.SpendPending, loaded.SpendTxID, loaded.Settled())
 	}
 }
+
+// 10. PR 8 round-3 regressions:
+//   - Initiator who ALREADY broadcast a redeem (SecretPublished=true) CAN fight
+//     a counterparty's pending refund with a higher-fee replacement redeem even
+//     after an intermediate eviction.
+//   - First automatic redeem of small contracts under high fees caps down to <=25%
+//     and broadcasts instead of refusing and stranding a participant.
+//   - Real Esplora Vin populated alongside 546-sat dust adopts the real spent
+//     400k funding AND marks StateRedeemed; a spent 5k side output does NOT
+//     displace a live 400k funding.
+//   - A false "dropped" OutspendOf reading preserves RedeemTx so a later auto
+//     fee bump still beats BIP125.
+//   - An unconfirmed refund whose locktime is still in the future is rejected.
+//   - minBumpRate handles extreme corrupt fees without hanging.
+func TestPR8Round3Regressions(t *testing.T) {
+	params := &chaincfg.RegressionNetParams
+
+	t.Run("initiator_can_fight_refund_after_secret_published", func(t *testing.T) {
+		refundKey, redeemKey := mustKey(t), mustKey(t)
+		secret, hash, _ := NewSecret()
+		lockPast := time.Now().Add(-1 * time.Hour).Unix()
+		contract, _ := BuildContract(refundKey.PKH, redeemKey.PKH, lockPast, hash)
+		addr, _ := ContractAddress(contract, params)
+		pk, _ := contractPkScript(contract, params)
+		fh, ft := fundingTxPaying(t, pk, 400_000)
+		f := FundingOutput{TxID: ft, Value: 400_000, Confirmed: true, PkScriptHex: hex.EncodeToString(pk)}
+		ref, err := BuildRefund(contract, f, refundKey, regtestDest, 10, params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := &stubBackend{
+			feeRate: 2,
+			rawTx:   map[string]string{ft: fh, ref.TxID: ref.RawHex},
+		}
+		m := newManager(t, b)
+		sw := &Swap{
+			ID: "ee0000000000000c", Network: "regtest", Role: RoleInitiator, Leg: LegReceive,
+			State: StateFunded, Key: redeemKey, CounterpartyPKH: refundKey.PKH,
+			Secret: secret, SecretHash: hash, AmountSats: 400_000, Contract: contract,
+			ContractAddr: addr.String(), DestAddr: regtestDest, LockTime: lockPast, Funding: &f,
+		}
+		_ = m.Store.Save(sw)
+
+		// 1. Initiator broadcasts first redeem -> SecretPublished becomes true.
+		got, err := m.RedeemAt(t.Context(), sw.ID, "", 5)
+		if err != nil || !got.SecretPublished {
+			t.Fatalf("first redeem failed or did not set SecretPublished: sw=%+v err=%v", got, err)
+		}
+		// 2. Evicted, then counterparty broadcasts a pending refund.
+		b.outspend = chain.Outspend{Spent: false}
+		if _, err := m.Refresh(t.Context(), sw.ID); err != nil {
+			t.Fatal(err)
+		}
+		b.outspend = chain.Outspend{Spent: true, TxID: ref.TxID, Status: chain.Status{Confirmed: false}}
+		afterRef, err := m.Refresh(t.Context(), sw.ID)
+		if err != nil || afterRef.State != StateRefunded || !afterRef.SpendPending || !afterRef.SecretPublished {
+			t.Fatalf("pending refund state unexpected: state=%s pending=%v pub=%v err=%v",
+				afterRef.State, afterRef.SpendPending, afterRef.SecretPublished, err)
+		}
+		// 3. Initiator MUST be allowed to fight the pending refund at 50 sat/vB.
+		fought, err := m.RedeemAt(t.Context(), sw.ID, "", 50)
+		if err != nil || fought.State != StateRedeemed || !fought.SpendPending {
+			t.Fatalf("initiator blocked from fighting refund after publishing secret: sw=%+v err=%v", fought, err)
+		}
+	})
+
+	t.Run("small_contract_first_redeem_caps_instead_of_blocking", func(t *testing.T) {
+		for _, tc := range []struct {
+			val  int64
+			rate float64
+		}{
+			{20_000, 16},
+			{50_000, 40},
+			{100_000, 80},
+		} {
+			refundKey, redeemKey := mustKey(t), mustKey(t)
+			secret, hash, _ := NewSecret()
+			lock := time.Now().Add(24 * time.Hour).Unix()
+			contract, _ := BuildContract(refundKey.PKH, redeemKey.PKH, lock, hash)
+			addr, _ := ContractAddress(contract, params)
+			pk, _ := contractPkScript(contract, params)
+			fh, ft := fundingTxPaying(t, pk, tc.val)
+			b := &stubBackend{feeRate: tc.rate, rawTx: map[string]string{ft: fh}}
+			m := newManager(t, b)
+			sw := &Swap{
+				ID: "ee0000000000000d", Network: "regtest", Role: RoleParticipant, Leg: LegReceive,
+				State: StateFunded, Key: redeemKey, CounterpartyPKH: refundKey.PKH,
+				Secret: secret, SecretHash: hash, AmountSats: tc.val, Contract: contract,
+				ContractAddr: addr.String(), DestAddr: regtestDest, LockTime: lock,
+				Funding: &FundingOutput{TxID: ft, Value: tc.val, Confirmed: true},
+			}
+			_ = m.Store.Save(sw)
+			got, err := m.Redeem(t.Context(), sw.ID, "")
+			if err != nil {
+				t.Fatalf("val=%d rate=%v: first redeem refused: %v", tc.val, tc.rate, err)
+			}
+			if got.RedeemTx.Fee*4 > tc.val {
+				t.Fatalf("val=%d rate=%v: fee %d exceeded 25%% cap", tc.val, tc.rate, got.RedeemTx.Fee)
+			}
+		}
+	})
+
+	t.Run("real_esplora_vin_adopts_spent_funding_over_dust_but_side_output_cannot_displace_live", func(t *testing.T) {
+		refundKey, redeemKey := mustKey(t), mustKey(t)
+		secret, hash, _ := NewSecret()
+		lock := time.Now().Add(24 * time.Hour).Unix()
+		contract, _ := BuildContract(refundKey.PKH, redeemKey.PKH, lock, hash)
+		addr, _ := ContractAddress(contract, params)
+		pk, _ := contractPkScript(contract, params)
+		outFor := func(v int64) chain.Vout {
+			return chain.Vout{ScriptPubKey: hex.EncodeToString(pk), ScriptPubKeyAddress: addr.String(), Value: v}
+		}
+
+		// Case A: Real Esplora Vin populated alongside 546-sat dust UTXO.
+		fh, ft := fundingTxPaying(t, pk, 400_000)
+		dh, dt := fundingTxPaying(t, pk, 546)
+		red, err := BuildRedeem(contract, FundingOutput{TxID: ft, Value: 400_000}, redeemKey, secret, regtestDest, 5, params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		redTx, _ := DecodeRawTx(red.RawHex)
+		conf := chain.Status{Confirmed: true, BlockHeight: 100}
+		bA := &stubBackend{
+			feeRate: 2,
+			utxos:   []chain.UTXO{{TxID: dt, Value: 546, Status: conf}},
+			addrTxs: []chain.Tx{
+				{
+					TxID:   red.TxID,
+					Status: conf,
+					Vin: []chain.Vin{{
+						TxID:         ft,
+						Vout:         0,
+						ScriptSigHex: hex.EncodeToString(redTx.TxIn[0].SignatureScript),
+					}},
+				},
+				{TxID: dt, Status: conf, Vout: []chain.Vout{outFor(546)}},
+				{TxID: ft, Status: conf, Vout: []chain.Vout{outFor(400_000)}},
+			},
+			rawTx:    map[string]string{ft: fh, dt: dh, red.TxID: red.RawHex},
+			txStatus: map[string]chain.Status{ft: conf, dt: conf, red.TxID: conf},
+		}
+		mA := newManager(t, bA)
+		swA := &Swap{
+			ID: "ee0000000000000e", Network: "regtest", Role: RoleParticipant, Leg: LegSend,
+			State: StateAwaitingFunding, Key: refundKey, CounterpartyPKH: redeemKey.PKH,
+			SecretHash: hash, AmountSats: 400_000, Contract: contract, ContractAddr: addr.String(),
+			DestAddr: regtestDest, LockTime: lock,
+		}
+		_ = mA.Store.Save(swA)
+		gotA, err := mA.Refresh(t.Context(), swA.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotA.Secret, secret) || gotA.Funding == nil || gotA.Funding.TxID != ft || gotA.State != StateRedeemed {
+			t.Fatalf("dust hid real spent funding with Vin populated: secret=%v funding=%+v state=%s",
+				len(gotA.Secret) > 0, gotA.Funding, gotA.State)
+		}
+
+		// Case B: A spent 5,000-sat side output must NOT displace a LIVE 400,000-sat funding.
+		sh, stx := fundingTxPaying(t, pk, 5_000)
+		sideRed, err := BuildRedeem(contract, FundingOutput{TxID: stx, Value: 5_000}, redeemKey, secret, regtestDest, 2, params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bB := &stubBackend{
+			feeRate: 2,
+			utxos:   []chain.UTXO{{TxID: ft, Value: 400_000, Status: conf}},
+			addrTxs: []chain.Tx{
+				{TxID: sideRed.TxID, Status: conf},
+				{TxID: stx, Status: conf, Vout: []chain.Vout{outFor(5_000)}},
+				{TxID: ft, Status: conf, Vout: []chain.Vout{outFor(400_000)}},
+			},
+			outspendByOut: map[string]chain.Outspend{stx + ":0": {Spent: true, TxID: sideRed.TxID, Status: conf}},
+			rawTx:         map[string]string{ft: fh, stx: sh, sideRed.TxID: sideRed.RawHex},
+			txStatus:      map[string]chain.Status{ft: conf, stx: conf, sideRed.TxID: conf},
+		}
+		mB := newManager(t, bB)
+		swB := &Swap{
+			ID: "ee0000000000000f", Network: "regtest", Role: RoleParticipant, Leg: LegSend,
+			State: StateFunded, Key: refundKey, CounterpartyPKH: redeemKey.PKH,
+			SecretHash: hash, AmountSats: 400_000, Contract: contract, ContractAddr: addr.String(),
+			DestAddr: regtestDest, LockTime: lock,
+			Funding: &FundingOutput{TxID: ft, Value: 400_000, Confirmed: true, PkScriptHex: hex.EncodeToString(pk)},
+		}
+		_ = mB.Store.Save(swB)
+		gotB, err := mB.Refresh(t.Context(), swB.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotB.Funding.TxID != ft || gotB.State != StateFunded {
+			t.Fatalf("5k spent side output displaced live 400k funding: funding=%s state=%s", gotB.Funding.TxID, gotB.State)
+		}
+		if !bytes.Equal(gotB.Secret, secret) {
+			t.Fatal("secret was not learned from side-output redeem")
+		}
+	})
+
+	t.Run("false_drop_preserves_redeem_baseline_for_bump", func(t *testing.T) {
+		refundKey, redeemKey := mustKey(t), mustKey(t)
+		secret, hash, _ := NewSecret()
+		lock := time.Now().Add(24 * time.Hour).Unix()
+		contract, _ := BuildContract(refundKey.PKH, redeemKey.PKH, lock, hash)
+		addr, _ := ContractAddress(contract, params)
+		pk, _ := contractPkScript(contract, params)
+		fh, ft := fundingTxPaying(t, pk, 400_000)
+		b := &bip125Backend{
+			stubBackend: &stubBackend{feeRate: 5, rawTx: map[string]string{ft: fh}},
+			inValue:     400_000,
+		}
+		m := newManager(t, b)
+		sw := &Swap{
+			ID: "ee00000000000010", Network: "regtest", Role: RoleParticipant, Leg: LegReceive,
+			State: StateFunded, Key: redeemKey, CounterpartyPKH: refundKey.PKH,
+			Secret: secret, SecretHash: hash, AmountSats: 400_000, Contract: contract,
+			ContractAddr: addr.String(), DestAddr: regtestDest, LockTime: lock,
+			Funding: &FundingOutput{TxID: ft, Value: 400_000, Confirmed: true},
+		}
+		_ = m.Store.Save(sw)
+		first, err := m.RedeemAt(t.Context(), sw.ID, "", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.rawTx[first.RedeemTx.TxID] = first.RedeemTx.RawHex
+		// Stale "unspent" reading, then recovers to pending spend.
+		b.outspend = chain.Outspend{Spent: false}
+		if _, err := m.Refresh(t.Context(), sw.ID); err != nil {
+			t.Fatal(err)
+		}
+		b.outspend = chain.Outspend{Spent: true, TxID: first.RedeemTx.TxID}
+		if _, err := m.Refresh(t.Context(), sw.ID); err != nil {
+			t.Fatal(err)
+		}
+		// Auto bump MUST still satisfy BIP125 against the original tx.
+		if _, err := m.RedeemAt(t.Context(), sw.ID, "", 0); err != nil {
+			t.Fatalf("bump after false drop failed BIP125: %v", err)
+		}
+	})
+
+	t.Run("premature_unconfirmed_refund_is_rejected", func(t *testing.T) {
+		refundKey, redeemKey := mustKey(t), mustKey(t)
+		_, hash, _ := NewSecret()
+		lockFuture := time.Now().Add(24 * time.Hour).Unix()
+		contract, _ := BuildContract(refundKey.PKH, redeemKey.PKH, lockFuture, hash)
+		addr, _ := ContractAddress(contract, params)
+		pk, _ := contractPkScript(contract, params)
+		fh, ft := fundingTxPaying(t, pk, 400_000)
+		f := FundingOutput{TxID: ft, Value: 400_000, Confirmed: true, PkScriptHex: hex.EncodeToString(pk)}
+		earlyRef, err := BuildRefund(contract, f, refundKey, regtestDest, 2, params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := &stubBackend{
+			feeRate:  2,
+			outspend: chain.Outspend{Spent: true, TxID: earlyRef.TxID, Status: chain.Status{Confirmed: false}},
+			rawTx:    map[string]string{ft: fh, earlyRef.TxID: earlyRef.RawHex},
+		}
+		m := newManager(t, b)
+		sw := &Swap{
+			ID: "ee00000000000011", Network: "regtest", Role: RoleParticipant, Leg: LegReceive,
+			State: StateFunded, Key: redeemKey, CounterpartyPKH: refundKey.PKH,
+			SecretHash: hash, AmountSats: 400_000, Contract: contract, ContractAddr: addr.String(),
+			DestAddr: regtestDest, LockTime: lockFuture, Funding: &f,
+		}
+		_ = m.Store.Save(sw)
+		got, err := m.Refresh(t.Context(), sw.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.State == StateRefunded {
+			t.Fatal("non-final refund with locktime 24h in future marked live swap refunded")
+		}
+	})
+
+	t.Run("minBumpRate_bounds_corrupt_extreme_fee", func(t *testing.T) {
+		got := minBumpRate(&SpendResult{Fee: 1e18, VSize: 300}, 300)
+		if got != float64(maxFeeRate) {
+			t.Fatalf("minBumpRate(1e18) = %v, want %v", got, maxFeeRate)
+		}
+	})
+}

@@ -105,6 +105,13 @@ type Swap struct {
 	// conflicting spend, Settled() returns false, DeletionRisk() still protects
 	// the ephemeral key, and the user can rebroadcast at a higher fee rate.
 	SpendPending bool `json:"spendPending,omitempty"`
+	// SecretPublished is set permanently once this browser has broadcast a
+	// Bitcoin redeem for this swap. Unlike RedeemTx or SpendPending, it is
+	// never cleared on eviction or replacement: once the preimage has entered a
+	// mempool, an initiator MUST be allowed to fight a counterparty's pending
+	// refund with a higher-fee redeem rather than sitting idle while the
+	// counterparty takes both legs.
+	SecretPublished bool `json:"secretPublished,omitempty"`
 
 	// FundingBroadcast is a payment to the contract this browser has already
 	// sent but has not yet seen come back off the chain. It is what closes the

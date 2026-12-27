@@ -141,8 +141,9 @@ type swapView struct {
 
 	// SpendTxID and SpendPending track whether the observed/broadcast Bitcoin
 	// spend is still unconfirmed in the mempool (can be replaced or fee-bumped).
-	SpendTxID    string `json:"spendTxid,omitempty"`
-	SpendPending bool   `json:"spendPending,omitempty"`
+	SpendTxID       string `json:"spendTxid,omitempty"`
+	SpendPending    bool   `json:"spendPending,omitempty"`
+	SecretPublished bool   `json:"secretPublished,omitempty"`
 
 	// FundingBroadcast is a payment already sent to the contract from this
 	// browser. The card uses it to stop offering to send a second one.
@@ -203,6 +204,7 @@ func view(sw *Swap) *swapView {
 		RedeemTx:                  sw.RedeemTx,
 		SpendTxID:                 sw.SpendTxID,
 		SpendPending:              sw.SpendPending,
+		SecretPublished:           sw.SecretPublished,
 		Zenon:                     sw.Zenon,
 		Events:                    sw.Events,
 		FundingBound:              sw.FundingBound(),
